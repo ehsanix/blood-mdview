@@ -1,0 +1,399 @@
+namespace bloodview
+
+extern service Desk {
+    fn pick(folder: i32, mut out: [u8]) -> i32 = "bloodview_pick"
+    fn open_url(url: [u8]) -> i32 = "bloodview_open_url"
+}
+
+priv fn pick(folder: bool) -> Option<str> needs { Desk } {
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    let n = Desk.pick(if folder { 1 } else { 0 }, mut buf.items.slice_mut(0, 8192))
+    if n <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
+}
+
+priv fn ask(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Desk, std.sys.Fs } {
+    match std.mem.replace(mut s.ask, Ask.None) {
+        .None => {}
+        .PickFile => if pick(false) is .Some(p) { s.open_path(p) }
+        .PickFolder => if pick(true) is .Some(p) { s.open_path(p) }
+        .Url(u) => if Desk.open_url(u) != 0 { s.notice = "Could not open ${u}" }
+        .FocusFilter => cmds.focus(filter_id())
+        .FocusQuery => cmds.focus(query_id())
+    }
+}
+
+/// Measures every character the note uses that has no width yet.
+priv fn measure(mut w: Widths, d: Doc, zoom: f32, sh: ui.Window) needs { ui.WindowHost } {
+    for b in d.blocks {
+        let heading = b.kind is .Heading
+        let size = size_for(b.kind, b.level) * zoom
+        for s in b.segs { measure_text(mut w, s.text, face_of(s, heading), frag_size(size, s.code), sh) }
+        for r in 0..b.rows.len() { for c in b.rows[r].cells { for s in c { measure_text(mut w, s.text, face_of(s, r == 0), frag_size(size, s.code), sh) } } }
+        if b.kind is .Code { measure_text(mut w, "0", ui.FACE_MONO, size, sh) }
+    }
+}
+
+/// Exact width of a run. Spaces at its ends count because it is measured between two bars.
+priv fn run_width(sh: ui.Window, text: str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    std.num.max(sh.measure_text("|${text}|", size, face, "") - sh.measure_text("||", size, face, ""), 0.0)
+}
+
+/// Replaces the summed widths, which ignore kerning, with exact ones.
+priv fn fit_lines(mut lines: Vec<Line>, size: f32, sh: ui.Window) needs { ui.WindowHost } {
+    for i in 0..lines.len() {
+        let x: f32 = 0.0
+        for k in 0..lines[i].bits.len() {
+            let t = lines[i].bits[k]
+            let f = lines[i].frags[t.frag]
+            let w = run_width(sh, lines[i].shown(t), frag_size(size, f.code), f.face)
+            lines[i].bits[k].x = x
+            lines[i].bits[k].w = w
+            x += w
+        }
+    }
+}
+
+priv fn fit(mut laid: Vec<Laid>, d: Doc, zoom: f32, sh: ui.Window) needs { ui.WindowHost } {
+    for i in 0..laid.len() {
+        let size = size_for(d.blocks[i].kind, d.blocks[i].level) * zoom
+        fit_lines(mut laid[i].lines, size, sh)
+        fit_lines(mut laid[i].code, size, sh)
+        for r in 0..laid[i].rows.len() {
+            for c in 0..laid[i].rows[r].cells.len() { fit_lines(mut laid[i].rows[r].cells[c].lines, size, sh) }
+        }
+    }
+}
+
+priv fn measure_text(mut w: Widths, text: str, face: u8, size: f32, sh: ui.Window) needs { ui.WindowHost } {
+    // Segoe UI has different shapes for small, text and display sizes, so measure at one of each.
+    let at: f32 = match size_step(size) { 0 => 11.0, 1 => 16.0, _ => 30.0 }
+    for c in text.chars() {
+        let ch: u32 = c
+        let key = width_key(face, ch, size)
+        if ch < 32 || w.em.contains(key) { continue }
+        let one: str = ""
+        one.push_char(c)
+        w.em.insert(key, run_width(sh, one, at, face) / at)
+    }
+    if !may_be_rtl(text) { return }
+    for line in text.split("\n") {
+        for part in line.split("\t") {
+            for word in part.split(" ") {
+                if !may_be_rtl(word) { continue }
+                let key = word_key(face, word, size)
+                if !w.words.contains(key) { w.words.insert(key, run_width(sh, rtl_text(word), at, face) / at) }
+            }
+        }
+    }
+}
+
+priv fn relayout(mut s: State, mut w: Widths, sh: ui.Window, vw: f32) needs { ui.WindowHost } {
+    if s.cur is .None { return }
+    let want = page_width(vw, s.side)
+    if want == s.laid_width { return }
+    let zoom = s.zoom_factor()
+    measure(mut w, s.doc, zoom, sh)
+    s.laid = lay_out(s.doc, want, zoom, w)
+    fit(mut s.laid, s.doc, zoom, sh)
+    // Rows may have moved, so an old selection could cover the wrong text.
+    s.select(.None)
+    s.laid_width = want
+    s.rev += 1
+}
+
+/// Moves the page after a jump or a scroll key, once the page has a position.
+priv fn settle(mut s: State, mut scene: ui.Scene<Msg>) {
+    let id = scroll_id(s.gen)
+    let dy: f32 = s.scroll.to_f32()
+    if s.jump is .Some(b) {
+        let .Some(view) = scene.rect_of(id) else { return }
+        let .Some(row) = scene.rect_of(block_id(s.gen, b)) else { return }
+        dy = row.y - view.y - 4.0
+    }
+    s.jump = .None
+    s.scroll = 0
+    let .Some(range) = scene.scroll_range_of(id) else { return }
+    if scene.eph.scroll_by(id, dy, range.most, scene.now_ns) { scene.scroll_moved = true; scene.invalidate() }
+}
+
+/// Width of the first `at` bytes of a stretch, as they look when the rest follows.
+priv fn lead_width(sh: ui.Window, text: str, at: u64, size: f32, face: u8, rtl: bool) -> f32 needs { ui.WindowHost } {
+    if !rtl { return run_width(sh, text[0..at], size, face) }
+    let part: str = text[0..at].clone()
+    // A letter that connects to the next one is narrower than the same letter at the end of a word.
+    if at > 0 && at < text.len() && first_strong(text[at..at + std.text.decode_char(text, at).len]) is .Some(_) { part.push("\u{200d}") }
+    run_width(sh, rtl_text(part), size, face)
+}
+
+/// Byte offset in `text` nearest to `x`, and the exact distance to it. Both count from where reading starts.
+priv fn nearest(sh: ui.Window, text: str, size: f32, face: u8, rtl: bool, x: f32) -> (u64, f32) needs { ui.WindowHost } {
+    if x <= 0.0 { return (0, 0.0) }
+    let stops: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() { at = cluster_end(text, at, text.len()); stops.push(at) }
+    // The last stop at or before `x`; the pointer is between it and the next.
+    let lo: u64 = 0
+    let hi = stops.len() - 1
+    let lo_w: f32 = 0.0
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let w = lead_width(sh, text, stops[mid], size, face, rtl)
+        if w <= x { lo = mid; lo_w = w } else { hi = mid - 1 }
+    }
+    if lo + 1 < stops.len() {
+        let next = lead_width(sh, text, stops[lo + 1], size, face, rtl)
+        if next - x < x - lo_w { return (stops[lo + 1], next) }
+    }
+    (stops[lo], lo_w)
+}
+
+/// Place in row `part` nearest to `x` points from the text's left edge.
+priv fn spot(s: State, sh: ui.Window, b: u64, part: u64, x: f32) -> Pos needs { ui.WindowHost } {
+    let size = size_for(s.doc.blocks[b].kind, s.doc.blocks[b].level) * s.zoom_factor()
+    let line = line_at(s.laid[b], part)
+    let text = part_text(s.laid[b], part)
+    // Beside the text means its beginning or its end, whatever is drawn nearest.
+    if x <= 0.0 { return Pos { b, part, at: if line.rtl { text.len() } else { 0 }, x: 0.0 } }
+    for t in line.bits {
+        if x >= t.x + t.w { continue }
+        let f = line.frags[t.frag]
+        let (k, w) = nearest(sh, text[t.from..t.to], frag_size(size, f.code), f.face, t.rtl, if t.rtl { t.x + t.w - x } else { x - t.x })
+        return Pos { b, part, at: t.from + k, x: if t.rtl { t.x + t.w - w } else { t.x + w } }
+    }
+    Pos { b, part, at: if line.rtl { 0 } else { text.len() }, x: 0.0 }
+}
+
+/// Exact distance from the text's left edge to byte `at`.
+priv fn offset_x(s: State, sh: ui.Window, b: u64, part: u64, at: u64) -> f32 needs { ui.WindowHost } {
+    let size = size_for(s.doc.blocks[b].kind, s.doc.blocks[b].level) * s.zoom_factor()
+    let line = line_at(s.laid[b], part)
+    let text = part_text(s.laid[b], part)
+    for t in line.bits {
+        if at < t.from || at >= t.to { continue }
+        let f = line.frags[t.frag]
+        let w = lead_width(sh, text[t.from..t.to], at - t.from, frag_size(size, f.code), f.face, t.rtl)
+        return if t.rtl { t.x + t.w - w } else { t.x + w }
+    }
+    0.0
+}
+
+/// Last of `n` rows under `parent` that starts at or above `y`.
+priv fn row_under(scene: ui.Scene<Msg>, parent: ui.Id, n: u64, y: f32) -> u64 {
+    let hit: u64 = 0
+    for i in 0..n { if scene.rect_of(parent.index(i)) is .Some(r) && r.y <= y { hit = i } else { break } }
+    hit
+}
+
+/// Place in the page nearest to a window point.
+priv fn locate(s: State, scene: ui.Scene<Msg>, sh: ui.Window, x: f32, y: f32) -> Option<Pos> needs { ui.WindowHost } {
+    if s.laid.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi = s.laid.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let .Some(r) = scene.rect_of(block_id(s.gen, mid)) else { return .None }
+        if r.y <= y { lo = mid } else { hi = mid - 1 }
+    }
+    let l = s.laid[lo]
+    let body = block_id(s.gen, lo).child("in").child("c")
+    if l.lines.len() > 0 {
+        let rows = body.child("t").child("l")
+        let i = row_under(scene, rows, l.lines.len(), y)
+        let .Some(r) = scene.rect_of(rows.index(i)) else { return .None }
+        return .Some(spot(s, sh, lo, i, x - r.x - line_left(.Start, r.w, l.lines[i])))
+    }
+    if l.code.len() > 0 {
+        let rows = body.child("code").child("c")
+        let i = row_under(scene, rows, l.code.len(), y)
+        let .Some(r) = scene.rect_of(rows.index(i)) else { return .None }
+        return .Some(spot(s, sh, lo, i, x - r.x))
+    }
+    if l.rows.len() > 0 {
+        let rows = body.child("table").child("r")
+        let i = row_under(scene, rows, l.rows.len(), y)
+        let cells = rows.index(i).child("c")
+        // Columns can run either way, so take the one whose middle is closest.
+        let c: u64 = 0
+        let best: f32 = 1.0e9
+        for k in 0..l.rows[i].cells.len() {
+            if scene.rect_of(cells.index(k)) is .Some(r) {
+                let off = std.num.max(std.num.max(r.x - x, x - r.x - r.w), 0.0)
+                if off < best { best = off; c = k }
+            }
+        }
+        let lines = cells.index(c).child("l")
+        let n = l.rows[i].cells[c].lines.len()
+        if n == 0 { return .Some(Pos { b: lo, part: cell_part(i, c, 0), at: 0, x: 0.0 }) }
+        let j = row_under(scene, lines, n, y)
+        let .Some(r) = scene.rect_of(lines.index(j)) else { return .None }
+        let left = line_left(s.doc.blocks[lo].sides[c], r.w, l.rows[i].cells[c].lines[j])
+        return .Some(spot(s, sh, lo, cell_part(i, c, j), x - r.x - left))
+    }
+    .Some(Pos { b: lo, part: 0, at: 0, x: 0.0 })
+}
+
+priv fn press(mut s: State, scene: ui.Scene<Msg>, sh: ui.Window, x: f32, y: f32, clicks: u32, extend: bool) needs { ui.WindowHost } {
+    s.mouse_x = x
+    s.mouse_y = y
+    let .Some(p) = locate(s, scene, sh, x, y) else { return }
+    if clicks == 2 {
+        let (a, b) = word_around(part_text(s.laid[p.b], p.part), p.at)
+        let from = Pos { b: p.b, part: p.part, at: a, x: offset_x(s, sh, p.b, p.part, a) }
+        let to = Pos { b: p.b, part: p.part, at: b, x: offset_x(s, sh, p.b, p.part, b) }
+        s.select(.Some(Sel { anchor: from, head: to }))
+        s.hold = .Fixed
+        return
+    }
+    if clicks > 2 {
+        s.select(select_blocks(s.laid, p.b, p.b))
+        s.hold = .Fixed
+        return
+    }
+    let anchor = if extend && s.sel is .Some(old) { old.anchor } else { p }
+    s.select(.Some(Sel { anchor, head: p }))
+    s.hold = .Dragging
+}
+
+/// Extends the selection to the mouse. Outside the page it also scrolls, and asks to be called again.
+priv fn drag(mut s: State, mut scene: ui.Scene<Msg>, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !(s.hold is .Dragging) { return false }
+    let .Some(old) = s.sel else { return false }
+    let id = scroll_id(s.gen)
+    let .Some(view) = scene.rect_of(id) else { return false }
+    let y = std.num.clamp(s.mouse_y, view.y, view.bottom() - 1.0)
+    if locate(s, scene, sh, s.mouse_x, y) is .Some(p) { s.select(.Some(Sel { anchor: old.anchor, head: p })) }
+    let past = s.mouse_y - y
+    if past == 0.0 { return false }
+    let .Some(range) = scene.scroll_range_of(id) else { return false }
+    let step = std.num.clamp(past * 0.5, -60.0, 60.0)
+    if !scene.eph.scroll_by(id, step, range.most, scene.now_ns) { return false }
+    scene.scroll_moved = true
+    scene.invalidate()
+    true
+}
+
+/// Handles messages that need the page's positions or the clipboard. Returns whether to scroll on.
+priv fn pointer(mut s: State, msg: Msg, mut scene: ui.Scene<Msg>, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    match msg {
+        .Press { x, y, clicks, extend } => { press(mut s, scene, sh, x, y, clicks, extend); false }
+        .Drag { x, y } => {
+            s.mouse_x = x
+            s.mouse_y = y
+            drag(mut s, mut scene, sh) && !s.ticking
+        }
+        .DragTick => { s.ticking = false; drag(mut s, mut scene, sh) }
+        .Copy => {
+            if s.sel is .Some(sel) && !sel.is_empty() {
+                let text = copy_text(s.doc, s.laid, sel)
+                if ui.WindowHost.clipboard_write(sh.host_handle(), text) == 1u64 { s.copied = true }
+                else { s.notice = "Could not copy. Another program may be using the clipboard." }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// First argument that is not one of the toolkit's own `--headless-render FILE --frames N` test flags.
+pub fn path_arg(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--headless-render" || args[i] == "--frames" { i += 2; continue }
+        if !args[i].starts_with("--") { return .Some(args[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Desk, std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = State {}
+        if path_arg(std.os.args()) is .Some(p) { s.open_path(p) }
+        run(move s)
+    }
+}
+
+/// `ui.app.run` with two additions: the page is laid out before it is drawn, and messages can move the page.
+priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, std.sys.Fs } {
+    let s = move start
+    let widths = Widths.new()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    if std.os.target() is .MacOs {
+        r.font(FACE_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 0u8)
+        r.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 0u8)
+    } else {
+        r.font(FACE_ITALIC, "SegoeUI-Italic", 0u8)
+        r.font(FACE_BOLD_ITALIC, "SegoeUI-BoldItalic", 0u8)
+    }
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        let title: str = if s.cur is .Some(ix) { "${title_of(s.lib.notes[ix].path)} - Bloodview" } else { "Bloodview" }
+        r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: 1120.0, h: 780.0 }, min: .Some(ui.Size { w: 640.0, h: 420.0 }) }
+        })
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let quit = r.maybe_queue_quit()
+                    if !(quit is .Done) { pump = move quit; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        relayout(mut s, mut widths, lw.sh, lw.session.scene.draft.vp().w)
+                        draw(s, mut lw.session.scene.draft)
+                        let _ = lw.sh.set_cursor(if s.over { .Text } else { .Default })
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let settling = msg is .Settle
+                    let pointing = msg is .Press { .. } || msg is .Drag { .. } || msg is .DragTick || msg is .Copy
+                    let again = false
+                    if settling || pointing {
+                        if slot is .Some(ix) {
+                            let leased = r.take_slot(ix)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(ix, move lw)
+                                if settling { settle(mut s, mut lw.session.scene) }
+                                else { again = pointer(mut s, msg, mut lw.session.scene, lw.sh) }
+                            }
+                        }
+                    }
+                    let sink = r.begin_on_any(slot)
+                    if again {
+                        s.ticking = true
+                        sink.after(std.time.millis(30), .DragTick)
+                    }
+                    if !settling && !pointing {
+                        update(mut s, move msg)
+                        ask(mut s, mut sink)
+                        if s.jump is .Some(_) || s.scroll != 0 { sink.after(std.time.millis(1), .Settle) }
+                    }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        clean = true
+    }
+    0u8
+}

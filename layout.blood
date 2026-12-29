@@ -1,0 +1,286 @@
+namespace bloodview
+
+pub const FACE_ITALIC: u8 = 16u8
+pub const FACE_BOLD_ITALIC: u8 = 17u8
+
+/// Character widths per em, measured once from the real fonts. Layout needs no window after that.
+pub struct Widths {
+    pub em: Map<u64, f32>
+    /// Per em too. Persian and Arabic letters change shape inside a word, so those words are measured whole.
+    pub words: Map<str, f32>
+}
+
+pub fn Widths.new() -> Widths { Widths { em: Map.new<u64, f32>(), words: Map.new<str, f32>() } }
+
+pub fn word_key(face: u8, word: str, size: f32) -> str { "${size_step(size)} ${face} ${word}" }
+
+/// Segoe UI draws small, text and display sizes with different proportions.
+pub fn size_step(size: f32) -> u64 { if size < 12.0 { 0 } else if size < 20.0 { 1 } else { 2 } }
+
+pub fn width_key(face: u8, ch: u32, size: f32) -> u64 { (size_step(size) * 256 + face.to_u64()) * 0x1000000u64 + ch.to_u64() }
+
+/// Width of `text` in points. A character that was never measured counts as 0.6 em.
+pub fn Widths.of(w: Widths, text: str, face: u8, size: f32) -> f32 {
+    if may_be_rtl(text) && w.words.lookup(word_key(face, text, size)) is .Some(em) { return em * size }
+    let total: f32 = 0.0
+    for c in text.chars() {
+        let ch: u32 = c
+        total += w.em.lookup(width_key(face, ch, size)) ?? 0.6
+    }
+    total * size
+}
+
+pub fn face_of(s: Seg, heading: bool) -> u8 {
+    if s.code { return ui.FACE_MONO }
+    let bold = s.bold || heading
+    if bold && s.ital { FACE_BOLD_ITALIC } else if bold { ui.FACE_SEMIBOLD } else if s.ital { FACE_ITALIC } else { ui.FACE_REGULAR }
+}
+
+/// One drawn run on a line.
+pub struct Frag {
+    pub text: str
+    pub face: u8
+    pub code: bool = false
+    pub strike: bool = false
+    pub link: str = ""
+}
+
+/// `brk` is what the source had where this line ends: a space, a line break, or nothing inside a word.
+/// `frags` are in reading order and `bits` in screen order. `rtl` is the direction of the paragraph.
+pub struct Line { pub frags: Vec<Frag> = [], pub w: f32 = 0.0, pub brk: str = "", pub rtl: bool = false, pub bits: Vec<Bit> = [] }
+
+pub struct Cell { pub lines: Vec<Line> }
+pub struct CellRow { pub cells: Vec<Cell> }
+
+pub struct Laid {
+    pub lines: Vec<Line> = []
+    pub code: Vec<Line> = []
+    pub cols: Vec<f32> = []
+    pub rows: Vec<CellRow> = []
+    /// List signs, quote bars and table columns start from the right.
+    pub rtl: bool = false
+}
+
+/// Font sizes in points at zoom 1.
+pub fn size_for(kind: Kind, level: u64) -> f32 {
+    if kind is .Code { return 14.0 }
+    if kind is .Table { return 15.0 }
+    if !(kind is .Heading) { return 16.0 }
+    match level { 1 => 30.0, 2 => 24.0, 3 => 20.0, 4 => 17.0, _ => 16.0 }
+}
+
+/// Inline code draws at 0.9 of the text around it.
+pub fn frag_size(size: f32, code: bool) -> f32 { if code { size * 0.9 } else { size } }
+
+/// One indivisible piece while wrapping: a word part, a run of spaces or a line break.
+@derive(Copy)
+priv struct Piece { seg: u64, from: u64, to: u64, w: f32, space: bool, hard: bool }
+
+priv fn pieces_of(segs: Vec<Seg>, heading: bool, size: f32, widths: Widths) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..segs.len() {
+        let s = segs[i]
+        let face = face_of(s, heading)
+        let sz = frag_size(size, s.code)
+        let n = s.text.len()
+        let at: u64 = 0
+        while at < n {
+            let b = s.text.byte(at)
+            if b == '\n' {
+                out.push(Piece { seg: i, from: at, to: at + 1, w: 0.0, space: false, hard: true })
+                at += 1
+                continue
+            }
+            let space = b == ' ' || b == '\t'
+            let end = at + 1
+            while end < n {
+                let e = s.text.byte(end)
+                if e == '\n' || (e == ' ' || e == '\t') != space { break }
+                end += 1
+            }
+            out.push(Piece { seg: i, from: at, to: end, w: widths.of(s.text[at..end], face, sz), space, hard: false })
+            at = end
+        }
+    }
+    out
+}
+
+priv fn put(mut line: Line, segs: Vec<Seg>, heading: bool, p: Piece) {
+    let s = segs[p.seg]
+    let face = face_of(s, heading)
+    let text: str = s.text[p.from..p.to].clone()
+    line.w += p.w
+    let n = line.frags.len()
+    if n > 0 {
+        let same = line.frags[n - 1].face == face && line.frags[n - 1].code == s.code && line.frags[n - 1].strike == s.strike && line.frags[n - 1].link == s.link
+        if same {
+            line.frags[n - 1].text.push(text)
+            return
+        }
+    }
+    line.frags.push(Frag { text, face, code: s.code, strike: s.strike, link: s.link.clone() })
+}
+
+/// Breaks runs into lines no wider than `max`. A word wider than a whole line breaks between characters.
+pub fn wrap(segs: Vec<Seg>, heading: bool, size: f32, max: f32, widths: Widths, rtl: bool) -> Vec<Line> {
+    let ps = pieces_of(segs, heading, size, widths)
+    let out: Vec<Line> = []
+    let cur = Line {}
+    let gap: Vec<Piece> = []
+    let gap_w: f32 = 0.0
+    let i: u64 = 0
+    while i < ps.len() {
+        let p = ps[i]
+        if p.hard {
+            cur.brk = "\n"
+            out.push(std.mem.replace(mut cur, Line {}))
+            gap.clear()
+            gap_w = 0.0
+            i += 1
+            continue
+        }
+        if p.space {
+            if cur.frags.len() > 0 { gap.push(p); gap_w += p.w }
+            i += 1
+            continue
+        }
+        // A word can span several runs, such as `**bold**,`.
+        let end = i
+        let word: f32 = 0.0
+        while end < ps.len() && !ps[end].space && !ps[end].hard { word += ps[end].w; end += 1 }
+        if cur.frags.len() > 0 && cur.w + gap_w + word > max {
+            cur.brk = if gap.is_empty() { "" } else { " " }
+            out.push(std.mem.replace(mut cur, Line {}))
+        } else {
+            for g in gap { put(mut cur, segs, heading, g) }
+        }
+        gap.clear()
+        gap_w = 0.0
+        for k in i..end {
+            if word <= max { put(mut cur, segs, heading, ps[k]); continue }
+            let s = segs[ps[k].seg]
+            let face = face_of(s, heading)
+            let sz = frag_size(size, s.code)
+            let at = ps[k].from
+            while at < ps[k].to {
+                let next = at + std.text.decode_char(s.text, at).len
+                let cw = widths.of(s.text[at..next], face, sz)
+                if cur.frags.len() > 0 && cur.w + cw > max { out.push(std.mem.replace(mut cur, Line {})) }
+                put(mut cur, segs, heading, Piece { seg: ps[k].seg, from: at, to: next, w: cw, space: false, hard: false })
+                at = next
+            }
+        }
+        i = end
+    }
+    if cur.frags.len() > 0 { out.push(cur) }
+    for k in 0..out.len() { arrange(mut out[k], rtl) }
+    out
+}
+
+/// A row of code always starts from the left. `more` means the source line goes on in the next row.
+priv fn code_line(move text: str, more: bool) -> Line {
+    let l = Line { brk: if more { "" } else { "\n" } }
+    if !text.is_empty() { l.frags.push(Frag { text, face: ui.FACE_MONO }) }
+    arrange(mut l, false)
+    l
+}
+
+/// Splits code into rows of at most `cols` characters, tabs shown as four spaces.
+pub fn code_rows(text: str, cols: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let src: str = text.replace("\t", "    ")
+    let at: u64 = 0
+    let n = src.len()
+    while at < n {
+        let nl = src.find_from("\n", at) catch { NotFound {} => n }
+        let from = at
+        let count: u64 = 0
+        let p = at
+        // Just after the last space of this row, and how many characters came before it.
+        let gap = at
+        let gap_count: u64 = 0
+        while p < nl {
+            if count == cols {
+                // Break at a space unless that would leave the row less than half full.
+                if gap > from && gap_count * 2 >= cols {
+                    out.push(code_line(src[from..gap].clone(), true))
+                    from = gap
+                    count -= gap_count
+                } else {
+                    out.push(code_line(src[from..p].clone(), true))
+                    from = p
+                    count = 0
+                }
+                gap = from
+                gap_count = 0
+            }
+            let d = std.text.decode_char(src, p)
+            p += d.len
+            count += 1
+            if src[p - d.len..p] == " " {
+                gap = p
+                gap_count = count
+            }
+        }
+        out.push(code_line(src[from..nl].clone(), false))
+        at = nl + 1
+    }
+    out
+}
+
+pub fn indent_px(b: Block, zoom: f32) -> f32 { (b.indent.to_f32() * 26.0 + b.quote.to_f32() * 18.0) * zoom }
+
+priv fn lay_table(b: Block, width: f32, size: f32, widths: Widths) -> Laid {
+    let pad: f32 = 24.0
+    // The first cell with letters sets the direction of the whole table. An English cell that
+    // starts with a quoted Persian word must not turn around.
+    let words: Vec<Seg> = []
+    for r in b.rows { for c in r.cells { for s in c { words.push(s.clone()) } } }
+    let rtl = runs_rtl(words)
+    let n = b.sides.len()
+    let cols: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    for r in 0..b.rows.len() {
+        for c in 0..n {
+            let one = wrap(b.rows[r].cells[c], r == 0, size, 1.0e9, widths, rtl)
+            for l in one { cols[c] = std.num.max(cols[c], l.w + pad + 6.0) }
+        }
+    }
+    let sum: f32 = 0.0
+    for c in cols { sum += c }
+    if sum > width {
+        // Columns under an equal share keep their width; the wide ones split what is left.
+        let fair = width / n.to_f32()
+        let small: f32 = 0.0
+        let wide: f32 = 0.0
+        for c in cols { if c <= fair { small += c } else { wide += c } }
+        for c in 0..n { if cols[c] > fair { cols[c] = std.num.max(cols[c] * (width - small) / wide, 48.0) } }
+    }
+    let rows: Vec<CellRow> = []
+    for r in 0..b.rows.len() {
+        let cells: Vec<Cell> = []
+        for c in 0..n { cells.push(Cell { lines: wrap(b.rows[r].cells[c], r == 0, size, cols[c] - pad, widths, rtl) }) }
+        rows.push(CellRow { cells })
+    }
+    Laid { cols, rows, rtl }
+}
+
+pub fn lay_out(d: Doc, width: f32, zoom: f32, widths: Widths) -> Vec<Laid> {
+    let out: Vec<Laid> = []
+    for b in d.blocks {
+        let room = std.num.max(width - indent_px(b, zoom), 120.0)
+        let size = size_for(b.kind, b.level) * zoom
+        out.push(match b.kind {
+            .Text | .Heading => {
+                let rtl = runs_rtl(b.segs)
+                Laid { lines: wrap(b.segs, b.kind is .Heading, size, room * 0.985, widths, rtl), rtl }
+            }
+            .Code => {
+                let cw = std.num.max(widths.of("0", ui.FACE_MONO, size), 1.0)
+                Laid { code: code_rows(b.text, std.num.max((((room - 32.0) / cw).to_u64()), 10)) }
+            }
+            .Table => lay_table(b, room, size, widths)
+            .Rule => Laid {}
+        })
+    }
+    out
+}

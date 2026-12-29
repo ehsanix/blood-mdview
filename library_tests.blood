@@ -1,0 +1,46 @@
+namespace bloodview
+
+priv fn sample() -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("v/sub")?
+    std.sys.Fs.make_dir_all("v/.git")?
+    std.sys.write_text("v/Home.md", "# Home\nSee [[deep note]] and [d](sub/Deep%20Note.md#part-two).\n")?
+    std.sys.write_text("v/sub/Deep Note.md", "back to [home](../Home.md)\n\nFind ME here\n")?
+    std.sys.write_text("v/.git/x.md", "hidden\n")?
+    std.sys.write_text("v/image.png", "no\n")?
+    open_library("v")
+}
+
+test "opens nested Markdown and skips hidden folders" {
+    provide { std.sys.MemFs } {
+        let l = sample()?
+        assert l.notes.len() == 2
+        assert l.notes[0].path == "Home.md" && l.notes[1].path == "sub/Deep Note.md"
+    }
+}
+
+test "links resolve inside the library only" {
+    provide { std.sys.MemFs } {
+        let l = sample()?
+        assert l.resolve("Home.md", "sub/Deep%20Note.md#Part-Two") == Target.Note { ix: 1, anchor: "part-two" }
+        assert l.resolve("sub/Deep Note.md", "../home.md") == Target.Note { ix: 0, anchor: "" }
+        assert l.resolve("Home.md", "wiki:Deep Note#Part Two") == Target.Note { ix: 1, anchor: "part-two" }
+        assert l.resolve("Home.md", "wiki:sub/deep note.md") == Target.Note { ix: 1, anchor: "" }
+        assert l.resolve("Home.md", "#top") == Target.Here { anchor: "top" }
+        assert l.resolve("Home.md", "../../etc.md") == Target.Missing
+        assert l.resolve("Home.md", "file:///c:/windows/notepad.exe") == Target.Missing
+        assert l.resolve("Home.md", "https://x.test/a") == Target.Web("https://x.test/a")
+    }
+}
+
+test "backlinks and search" {
+    provide { std.sys.MemFs } {
+        let l = sample()?
+        let b = l.backlinks()
+        assert b[0].len() == 1 && b[0][0] == 1
+        assert b[1].len() == 1 && b[1][0] == 0
+        let h = l.search("find me", 10)
+        assert h.len() == 1 && h[0].note == 1 && h[0].line == 3
+        assert l.search("  ", 10).len() == 0
+        assert l.search("home", 1).len() == 1
+    }
+}

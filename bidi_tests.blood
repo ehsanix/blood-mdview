@@ -1,0 +1,87 @@
+namespace bloodview
+
+priv fn line_of(text: str, rtl: bool) -> Line {
+    let l = Line { frags: [Frag { text: text.clone(), face: 0u8 }] }
+    arrange(mut l, rtl)
+    l
+}
+
+test "Persian words are drawn from right to left" {
+    if !(std.os.target() is .Windows) { return }
+    // Written with escapes, because editors would reorder these lines too. A b c stand for alef, be, pe.
+    assert on_screen("\u{627}\u{628}\u{67e}") == "\u{67e}\u{628}\u{627}"
+    assert on_screen("say \u{627}\u{628} now") == "say \u{628}\u{627} now"
+    // An English sentence with two Persian words keeps them together, second word on the left.
+    assert on_screen("x \u{627}\u{628} \u{67e} y") == "x \u{67e} \u{628}\u{627} y"
+    assert on_screen("plain English (1)") == "plain English (1)"
+}
+
+test "numbers, brackets and full stops in Persian text" {
+    if !(std.os.target() is .Windows) { return }
+    assert on_screen("\u{627} 123.") == ".123 \u{627}"
+    assert on_screen("\u{627} \u{6f1}\u{6f2}") == "\u{6f1}\u{6f2} \u{627}"
+    assert on_screen("\u{627} (\u{628})") == "(\u{628}) \u{627}"
+    assert in_order("1.", true) == ".1" && in_order("1.", false) == "1."
+}
+
+test "marks stay with their letter and the half-space stays between letters" {
+    if !(std.os.target() is .Windows) { return }
+    assert on_screen("\u{628}\u{64e}\u{67e}") == "\u{67e}\u{628}\u{64e}"
+    assert on_screen("\u{645}\u{6cc}\u{200c}\u{634}") == "\u{634}\u{200b}\u{6cc}\u{645}"
+}
+
+test "the first real letter sets the direction, code only when alone" {
+    assert first_strong("12 \u{627}") is .Some(true) && first_strong("a \u{627}") is .Some(false) && first_strong("1 - 2") is .None
+    assert runs_rtl([Seg { text: "code", code: true }, Seg { text: " \u{627}" }])
+    assert !runs_rtl([Seg { text: "code", code: true }]) && !runs_rtl([Seg { text: "a \u{627}" }])
+}
+
+test "bits cover the whole line once, and split where the look changes" {
+    let l = Line { frags: [Frag { text: "\u{627}\u{628} ", face: 0u8 }, Frag { text: "\u{67e} ok", face: 1u8 }] }
+    arrange(mut l, true)
+    let total: u64 = 0
+    for b in l.bits { total += b.to - b.from }
+    assert total == 10
+    // Read from the left: "ok", then the rest of the second run, then the first run.
+    assert l.bits.len() == 3 && l.shown(l.bits[0]) == "ok" && l.bits[2].frag == 0
+}
+
+test "highlight in mixed text follows the letters" {
+    let l = line_of("ab \u{627}\u{628}\u{67e} cd", false)
+    assert l.bits.len() == 3
+    for i in 0..3 { l.bits[i].x = i.to_f32() * 30.0; l.bits[i].w = 30.0 }
+    // From inside "ab" to after the first Persian letter: two separate stretches.
+    let s = Option.Some(Sel { anchor: Pos { b: 0, part: 0, at: 1, x: 10.0 }, head: Pos { b: 0, part: 0, at: 5, x: 50.0 } })
+    let r = spans_in(s, 0, 0, l)
+    assert r.len() == 2
+    let (a, b) = r[0]
+    let (c, d) = r[1]
+    assert a == 10.0 && b == 30.0 && c == 50.0 && d == 60.0
+}
+
+test "Persian copies in reading order" {
+    let src = "\u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f}\u{60c} **\u{627}\u{628}** 12"
+    let d = parse(src)
+    let l = lay_out(d, 60.0, 1.0, Widths.new())
+    let .Some(s) = select_blocks(l, 0, 0) else { assert false; return }
+    assert copy_text(d, l, s) == "\u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f}\u{60c} \u{627}\u{628} 12"
+    let (a, b) = word_around("\u{645}\u{6cc}\u{200c}\u{634}\u{60c}", 0)
+    assert a == 0 && b == 9
+}
+
+test "table cells follow the direction of the table" {
+    let l = lay_out(parse("| Part | Does |\n|---|---|\n| a | \u{627} becomes b |\n\n| \u{627} | \u{628} |\n|---|---|\n| a | b |\n"), 600.0, 1.0, Widths.new())
+    assert !l[0].rtl && !l[0].rows[1].cells[1].lines[0].rtl
+    assert l[1].rtl && l[1].rows[1].cells[0].lines[0].rtl
+}
+
+test "reversing works the same on every system" {
+    assert flip("\u{627}\u{628}") == "\u{628}\u{627}"
+    assert flip("(\u{645}\u{6cc}\u{200c}\u{634})") == "(\u{634}\u{200b}\u{6cc}\u{645})"
+}
+
+test "other systems get right-to-left text as written, with its direction marked" {
+    if std.os.target() is .Windows { return }
+    assert rtl_text("\u{627}\u{628}") == "\u{200f}\u{627}\u{628}\u{200f}"
+    assert in_order("1.", true) == "\u{200f}1." && in_order("plain", false) == "plain"
+}

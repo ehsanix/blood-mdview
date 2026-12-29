@@ -1,0 +1,170 @@
+namespace bloodview
+
+// Blood's Windows text drawing always lays text out from left to right, so Persian, Arabic and
+// Hebrew would come out backwards. This file puts each line in screen order before it is drawn:
+// Unicode's rules (UAX #9) decide the order, and right-to-left stretches are handed over reversed.
+// Other systems reverse those stretches themselves, so there they are handed over as written.
+
+/// One stretch of a line with a single look and direction. A line's bits are in screen order.
+pub struct Bit {
+    pub frag: u64
+    /// Bytes of the line's text that this stretch covers.
+    pub from: u64
+    pub to: u64
+    pub rtl: bool = false
+    /// What to draw, or empty when it is the whole run unchanged.
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+/// Hebrew, the first right-to-left script, starts at U+0590, which is byte 0xD6 in UTF-8.
+pub fn may_be_rtl(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 0xD6u8 { return true } }
+    false
+}
+
+priv fn is_rtl_class(c: u8) -> bool { c == ui.tokens.BIDI_R || c == ui.tokens.BIDI_AL }
+
+/// Whether the first letter with a direction is right-to-left, or nothing when there is none.
+pub fn first_strong(text: str) -> Option<bool> {
+    for c in text.chars() {
+        let ch: u32 = c
+        let k = ui.tokens.bidi_class(ch)
+        if is_rtl_class(k) { return .Some(true) }
+        if k == ui.tokens.BIDI_L { return .Some(false) }
+    }
+    .None
+}
+
+/// Direction of a paragraph. Inline code only decides when there is no other text with a direction.
+pub fn runs_rtl(segs: Vec<Seg>) -> bool {
+    for code in [false, true] {
+        for s in segs { if s.code == code { if first_strong(s.text) is .Some(r) { return r } } }
+    }
+    false
+}
+
+/// Brackets and arrows of comparison face the other way inside right-to-left text.
+priv fn mirror(ch: u32) -> str {
+    match ch {
+        0x28 => ")", 0x29 => "(", 0x5b => "]", 0x5d => "[", 0x7b => "}", 0x7d => "{", 0x3c => ">", 0x3e => "<"
+        0xab => "\u{bb}", 0xbb => "\u{ab}", 0x2039 => "\u{203a}", 0x203a => "\u{2039}"
+        0x2264 => "\u{2265}", 0x2265 => "\u{2264}"
+        _ => ""
+    }
+}
+
+/// Marks that only steer direction and have nothing to draw.
+priv fn is_control(ch: u32) -> bool {
+    ch == 0x61c || ch == 0x200e || ch == 0x200f || (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069)
+}
+
+priv fn reversed_here() -> bool { std.os.target() is .Windows }
+
+/// A right-to-left stretch as this system's text drawing needs it. The marks around it keep the
+/// direction when it holds only signs, such as a bracket.
+pub fn rtl_text(text: str) -> str { if reversed_here() { flip(text) } else { "\u{200f}${text}\u{200f}" } }
+
+/// Right-to-left text in the order it appears on screen, from left to right.
+pub fn flip(text: str) -> str {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() { starts.push(at); at = cluster_end(text, at, text.len()) }
+    let out: str = ""
+    let end = text.len()
+    let i = starts.len()
+    while i > 0 {
+        i -= 1
+        let one = text[starts[i]..end]
+        end = starts[i]
+        let first: u32 = std.text.decode_char(one, 0).c
+        let letter = is_rtl_class(ui.tokens.bidi_class(first))
+        // A joiner belongs to its letter, but acts on the next one, which is now on the left.
+        // The font draws a bar for the half-space here, so a zero-width space stands in for it.
+        if letter {
+            for c in one.chars() {
+                let ch: u32 = c
+                if ch == 0x200c { out.push("\u{200b}") }
+                if ch == 0x200d { out.push("\u{200d}") }
+            }
+        }
+        for c in one.chars() {
+            let ch: u32 = c
+            if is_control(ch) || ch == 0x200c || (letter && ch == 0x200d) { continue }
+            let m = mirror(ch)
+            if m.is_empty() { out.push_char(c) } else { out.push(m) }
+        }
+    }
+    out
+}
+
+/// End of the character at `at`, with the marks that belong to it.
+pub fn cluster_end(text: str, at: u64, limit: u64) -> u64 { std.num.max(std.text.cluster_bounded(text, at, limit).end, at + 1) }
+
+/// Works out the screen order of a line in a paragraph that runs `rtl`.
+pub fn arrange(mut line: Line, rtl: bool) {
+    line.rtl = rtl
+    line.bits.clear()
+    let text: str = ""
+    for f in line.frags { text.push(f.text) }
+    if !rtl && !may_be_rtl(text) {
+        let at: u64 = 0
+        for i in 0..line.frags.len() {
+            let n = line.frags[i].text.len()
+            line.bits.push(Bit { frag: i, from: at, to: at + n })
+            at += n
+        }
+        return
+    }
+    let stops: Vec<u64> = []
+    let owner: Vec<u64> = []
+    let levels: Vec<u8> = []
+    let at: u64 = 0
+    for i in 0..line.frags.len() {
+        let end = at + line.frags[i].text.len()
+        while at < end {
+            let next = cluster_end(text, at, end)
+            let k = ui.tokens.BidiCluster.new()
+            for c in text[at..next].chars() { let ch: u32 = c; k.push(ch) }
+            stops.push(at)
+            owner.push(i)
+            levels.push(k.finish())
+            at = next
+        }
+    }
+    let n = stops.len()
+    stops.push(at)
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, rtl)
+    let runs: Vec<ui.tokens.BidiRun> = []
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && levels[j] == levels[i] && owner[j] == owner[i] { j += 1 }
+        runs.push(ui.tokens.BidiRun { start: i, len: j - i, level: levels[i] })
+        i = j
+    }
+    ui.tokens.bidi_reorder_runs_in_place(mut runs)
+    for r in runs {
+        let from = stops[r.start]
+        let to = stops[r.start + r.len]
+        let part = text[from..to]
+        line.bits.push(Bit { frag: owner[r.start], from, to, rtl: r.is_rtl(), text: if r.is_rtl() { rtl_text(part) } else { part.clone() } })
+    }
+}
+
+/// What to draw for a bit.
+pub fn Line.shown(l: Line, b: Bit) -> str { if b.text.is_empty() && !b.rtl { l.frags[b.frag].text.clone() } else { b.text.clone() } }
+
+/// One line of plain text, ready to draw, for file names, labels and list numbers.
+pub fn on_screen(text: str) -> str { in_order(text, first_strong(text) ?? false) }
+
+pub fn in_order(text: str, rtl: bool) -> str {
+    if !rtl && !may_be_rtl(text) { return text.clone() }
+    if !reversed_here() { return if rtl { "\u{200f}${text}" } else { "\u{200e}${text}" } }
+    let l = Line { frags: [Frag { text: text.clone(), face: ui.FACE_REGULAR }] }
+    arrange(mut l, rtl)
+    let out: str = ""
+    for b in l.bits { out.push(l.shown(b)) }
+    out
+}

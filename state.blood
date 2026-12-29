@@ -1,0 +1,252 @@
+namespace bloodview
+
+pub enum Msg {
+    PickFile, PickFolder, Reload
+    Show(u64), Follow(str), Back, Forward
+    Filter(str), Query(str), Find, Files, ToggleSide, Clear
+    Hit(u64), Jump(u64), Scroll(i64), Zoom(i64)
+    Settle
+    /// The mouse went down on, moved over or left the page. `x` and `y` are window points.
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release, DragTick, Over(bool)
+    SelectAll, Copy
+}
+
+/// Work the window loop does after a message, because it needs the window or the system.
+@derive(Eq, Show)
+pub enum Ask { None, PickFile, PickFolder, Url(str), FocusFilter, FocusQuery }
+
+@derive(Copy, Eq, Show)
+pub enum Hold { None, Dragging, Fixed }
+
+@derive(Copy, Eq, Show)
+pub enum Panel { Files, Search }
+
+pub struct State {
+    pub lib: Library = Library {}
+    pub links_in: Vec<Vec<u64>> = []
+    pub cur: Option<u64> = .None
+    pub doc: Doc = Doc {}
+    pub laid: Vec<Laid> = []
+    pub laid_width: f32 = 0.0
+    /// Changes whenever the page must be drawn again.
+    pub rev: u64 = 0
+    /// Changes when another note opens, so each note starts at its top.
+    pub gen: u64 = 0
+    pub back: Vec<str> = []
+    pub forward: Vec<str> = []
+    pub panel: Panel = .Files
+    pub side: bool = true
+    pub filter: str = ""
+    pub query: str = ""
+    pub hits: Vec<Hit> = []
+    pub zoom: i64 = 100
+    pub notice: str = ""
+    pub ask: Ask = .None
+    pub jump: Option<u64> = .None
+    pub scroll: i64 = 0
+    pub sel: Option<Sel> = .None
+    /// `Dragging` extends the selection; `Fixed` keeps a double-clicked word while the button is down.
+    pub hold: Hold = .None
+    pub mouse_x: f32 = 0.0
+    pub mouse_y: f32 = 0.0
+    /// A `DragTick` is on its way, scrolling the page while the mouse is held outside it.
+    pub ticking: bool = false
+    pub over: bool = false
+    pub copied: bool = false
+}
+
+pub fn State.has_selection(s: State) -> bool { s.sel is .Some(x) && !x.is_empty() }
+
+pub fn State.select(mut s: State, sel: Option<Sel>) {
+    s.sel = sel
+    s.copied = false
+}
+
+pub fn State.zoom_factor(s: State) -> f32 { s.zoom.to_f32() / 100.0 }
+
+pub fn State.path(s: State) -> str {
+    if s.cur is .Some(ix) { s.lib.notes[ix].path.clone() } else { "" }
+}
+
+/// Shows note `ix` without touching history.
+pub fn State.load(mut s: State, ix: u64) {
+    if ix >= s.lib.notes.len() { return }
+    s.doc = parse(s.lib.notes[ix].text)
+    s.select(.None)
+    s.hold = .None
+    s.cur = .Some(ix)
+    s.laid_width = 0.0
+    s.gen += 1
+    s.rev += 1
+    s.notice = ""
+    s.jump = .None
+}
+
+pub fn State.visit(mut s: State, ix: u64) {
+    if s.cur is .Some(now) {
+        if now == ix { return }
+        s.back.push(s.path())
+        s.forward.clear()
+    }
+    s.load(ix)
+}
+
+/// First block of the heading with this anchor. Repeated headings get `-1`, `-2` as on GitHub.
+pub fn State.anchor_block(s: State, anchor: str) -> Option<u64> {
+    let seen: Vec<str> = []
+    for i in 0..s.doc.blocks.len() {
+        if !(s.doc.blocks[i].kind is .Heading) { continue }
+        let base = slug(plain(s.doc.blocks[i].segs))
+        let same: u64 = 0
+        for x in seen { if x == base { same += 1 } }
+        let full: str = if same == 0 { base.clone() } else { "${base}-${same}" }
+        if full == anchor { return .Some(i) }
+        seen.push(base)
+    }
+    .None
+}
+
+pub fn State.go_anchor(mut s: State, anchor: str) {
+    if anchor.is_empty() { return }
+    s.jump = s.anchor_block(anchor)
+    if s.jump is .None { s.notice = "No heading matches #${anchor}" }
+}
+
+/// Block that contains a source line.
+pub fn block_at(d: Doc, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..d.blocks.len() { if d.blocks[i].line <= line { best = .Some(i) } }
+    best
+}
+
+pub fn State.use_library(mut s: State, move lib: Library, want: str) {
+    s.links_in = lib.backlinks()
+    s.lib = move lib
+    s.back.clear()
+    s.forward.clear()
+    s.cur = .None
+    s.filter = ""
+    s.hits = []
+    s.query = ""
+    s.panel = .Files
+    s.select(.None)
+    s.hold = .None
+    s.doc = Doc {}
+    s.laid = []
+    s.laid_width = 0.0
+    s.rev += 1
+    s.gen += 1
+    s.notice = ""
+    if s.lib.index_of(want) is .Some(ix) { s.load(ix) }
+    else if s.lib.notes.len() > 0 && want.is_empty() {
+        let first: u64 = 0
+        for i in 0..s.lib.notes.len() {
+            let low = std.text.lower(s.lib.notes[i].path)
+            if low == "readme.md" || low == "index.md" || low == "welcome.md" { first = i; break }
+        }
+        s.load(first)
+    }
+    if !want.is_empty() && s.cur is .None { s.notice = "Could not open ${want}. It must be a UTF-8 text file under 8 MB." }
+    else if s.lib.notes.is_empty() { s.notice = "No Markdown files in this folder." }
+    else if s.lib.capped { s.notice = "Large folder: showing the first ${s.lib.notes.len()} files." }
+    else if s.lib.skipped > 0 { s.notice = "${s.lib.skipped} file(s) could not be read." }
+}
+
+/// Opens a file or a folder from disk. A file brings its folder along.
+pub fn State.open_path(mut s: State, raw: str) needs { std.sys.Fs } {
+    let p = slashes(raw)
+    while p.len() > 3 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => { s.notice = "Cannot find ${raw}"; return } }
+    if st.kind is .Dir { s.use_library(open_library(p), ""); return }
+    let dir = dir_of(p)
+    if dir.is_empty() { dir = "." }
+    let lib = open_library(dir)
+    let name = name_of(p)
+    if lib.index_of(name) is .None {
+        if move read_note(dir, name) is .Some(n) { lib.notes.push(move n) }
+    }
+    s.use_library(move lib, name)
+}
+
+pub fn State.reload(mut s: State) needs { std.sys.Fs } {
+    if s.lib.root.is_empty() { return }
+    let path = s.path()
+    let lib = open_library(s.lib.root)
+    s.links_in = lib.backlinks()
+    s.lib = move lib
+    s.cur = .None
+    if s.lib.index_of(path) is .Some(ix) {
+        let gen = s.gen
+        s.load(ix)
+        s.gen = gen
+    } else {
+        s.doc = Doc {}
+        s.laid = []
+        s.select(.None)
+        s.rev += 1
+        s.notice = if path.is_empty() { "" } else { "${path} is no longer there" }
+    }
+    s.hits = s.lib.search(s.query, 300)
+}
+
+priv fn State.step(mut s: State, is_back: bool) {
+    while true {
+        let next = if is_back { s.back.pop() catch { NotFound {} => return } } else { s.forward.pop() catch { NotFound {} => return } }
+        if s.lib.index_of(next) is .Some(ix) {
+            let here = s.path()
+            if is_back { s.forward.push(here) } else { s.back.push(here) }
+            s.load(ix)
+            return
+        }
+    }
+}
+
+priv fn State.follow(mut s: State, link: str) {
+    match s.lib.resolve(s.path(), link) {
+        .Web(url) => s.ask = .Url(url.clone())
+        .Note { ix, anchor } => { s.visit(ix); s.go_anchor(anchor) }
+        .Here { anchor } => s.go_anchor(anchor)
+        .Missing => {
+            let shown: str = if link.starts_with("wiki:") { link[5..link.len()].clone() } else { link.clone() }
+            s.notice = "Not in this folder: ${shown}"
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) needs { std.sys.Fs } {
+    match move msg {
+        .PickFile => s.ask = .PickFile
+        .PickFolder => s.ask = .PickFolder
+        .Reload => s.reload()
+        .Show(ix) => s.visit(ix)
+        .Follow(link) => { s.hold = .None; s.select(.None); s.follow(link) }
+        .Back => s.step(true)
+        .Forward => s.step(false)
+        .Filter(t) => s.filter = move t
+        .Query(t) => { s.query = move t; s.hits = s.lib.search(s.query, 300) }
+        .Find => { s.side = true; s.panel = .Search; s.ask = .FocusQuery }
+        .Files => { s.side = true; s.panel = .Files; s.ask = .FocusFilter }
+        .ToggleSide => s.side = !s.side
+        .Clear => {
+            if s.has_selection() { s.select(.None); return }
+            if s.panel is .Search { s.panel = .Files } else { s.filter = "" }
+            s.notice = ""
+        }
+        .Hit(i) => if i < s.hits.len() {
+            let ix = s.hits[i].note
+            let line = s.hits[i].line
+            s.visit(ix)
+            s.jump = block_at(s.doc, line)
+        }
+        .Jump(b) => s.jump = .Some(b)
+        .Scroll(d) => s.scroll = d
+        .Zoom(d) => { s.zoom = if d == 0 { 100 } else { std.num.clamp(s.zoom + d, 60, 200) }; s.laid_width = 0.0; s.rev += 1 }
+        .SelectAll => if s.cur is .Some(_) { s.select(select_blocks(s.laid, 0, s.laid.len())) }
+        .Over(on) => s.over = on
+        .Release => s.hold = .None
+        // These need the window, so the window loop handles them.
+        .Settle | .Press { .. } | .Drag { .. } | .DragTick | .Copy => {}
+    }
+}

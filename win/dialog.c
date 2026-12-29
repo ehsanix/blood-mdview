@@ -1,0 +1,70 @@
+// Windows file picker and browser launch for Bloodview.
+#include <windows.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+// Shows the Windows picker. Writes the chosen UTF-8 path to `out`.
+// Returns its length, 0 when cancelled, or -1 on failure.
+int32_t bloodview_pick(int32_t folder, uint8_t *out, size_t cap) {
+    HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int32_t result = -1;
+    IFileOpenDialog *dlg = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dlg);
+    if (SUCCEEDED(hr)) {
+        DWORD opts = 0;
+        dlg->lpVtbl->GetOptions(dlg, &opts);
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if (folder) {
+            opts |= FOS_PICKFOLDERS;
+        } else {
+            COMDLG_FILTERSPEC types[2] = {
+                { L"Markdown", L"*.md;*.markdown;*.mdown;*.mkd" },
+                { L"All files", L"*.*" },
+            };
+            dlg->lpVtbl->SetFileTypes(dlg, 2, types);
+        }
+        dlg->lpVtbl->SetOptions(dlg, opts);
+        hr = dlg->lpVtbl->Show(dlg, GetActiveWindow());
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            result = 0;
+        } else if (SUCCEEDED(hr)) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &item))) {
+                PWSTR path = NULL;
+                if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
+                    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, (char *)out, (int)cap, NULL, NULL);
+                    if (n > 1) result = n - 1;
+                    CoTaskMemFree(path);
+                }
+                item->lpVtbl->Release(item);
+            }
+        }
+        dlg->lpVtbl->Release(dlg);
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return result;
+}
+
+static int has_prefix(const char *s, const char *prefix) {
+    return _strnicmp(s, prefix, strlen(prefix)) == 0;
+}
+
+// Opens a web or mail address in the default app. Every other scheme is refused, because
+// ShellExecute would otherwise run local programs named by a document.
+int32_t bloodview_open_url(const uint8_t *url, size_t len) {
+    char text[2048];
+    wchar_t wide[2048];
+    if (len == 0 || len >= sizeof text) return -1;
+    memcpy(text, url, len);
+    text[len] = 0;
+    if (strlen(text) != len) return -1;
+    for (size_t i = 0; i < len; i++) {
+        if ((unsigned char)text[i] <= ' ' || text[i] == '"') return -1;
+    }
+    if (!has_prefix(text, "https://") && !has_prefix(text, "http://") && !has_prefix(text, "mailto:")) return -1;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, 2048) == 0) return -1;
+    return (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) > 32 ? 0 : -1;
+}

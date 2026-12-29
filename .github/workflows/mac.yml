@@ -1,0 +1,47 @@
+name: Mac app
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: blood --all-errors check
+      - name: Test
+        run: blood test
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build bloodview.main -o build/bloodview
+          sh mac/package.sh
+      - name: Draw sample pages
+        run: |
+          mkdir -p shots
+          bin=build/Bloodview.app/Contents/MacOS/bloodview
+          "$bin" sample/Welcome.md --headless-render shots/welcome.png --frames 8
+          "$bin" "sample/guides/Tables and code.md" --headless-render shots/tables.png --frames 8
+          "$bin" "sample/guides/Persian and English.md" --headless-render shots/persian.png --frames 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sample-pages
+          path: shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodview-mac
+          path: build/Bloodview-mac.zip
+          if-no-files-found: error

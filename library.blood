@@ -1,0 +1,184 @@
+namespace bloodview
+
+pub const MAX_FILES: u64 = 3000
+pub const MAX_BYTES: u64 = 8388608
+
+pub struct Note { pub path: str, pub text: str, pub low: str }
+
+/// A folder of Markdown files, read once when it is opened.
+pub struct Library {
+    pub root: str = ""
+    pub notes: Vec<Note> = []
+    /// Files that could not be shown: too large, unreadable or not UTF-8.
+    pub skipped: u64 = 0
+    pub capped: bool = false
+}
+
+pub fn is_md(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdown") || low.ends_with(".mkd")
+}
+
+pub fn slashes(p: str) -> str { p.replace("\\", "/") }
+
+pub fn dir_of(p: str) -> str {
+    let end = p.len()
+    while end > 0 { end -= 1; if p.byte(end) == '/' { return p[0..end].clone() } }
+    ""
+}
+
+pub fn name_of(p: str) -> str {
+    let d = dir_of(p)
+    if d.is_empty() && !p.starts_with("/") { p.clone() } else { p[d.len() + 1..p.len()].clone() }
+}
+
+/// File name without its Markdown extension.
+pub fn title_of(p: str) -> str {
+    let n = name_of(p)
+    if !is_md(n) { return n }
+    let end = n.len()
+    while end > 0 { end -= 1; if n.byte(end) == '.' { break } }
+    n[0..end].clone()
+}
+
+priv fn scan(root: str, rel: str, depth: u64, mut paths: Vec<str>, mut seen: u64, mut lib: Library) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let dir: str = if rel.is_empty() { root.clone() } else { "${root}/${rel}" }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if paths.len() >= MAX_FILES || seen >= 50000 { lib.capped = true; return }
+        seen += 1
+        if e.name.starts_with(".") || e.hidden || e.name == "node_modules" { continue }
+        let path: str = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind is .Dir { scan(root, path, depth + 1, mut paths, mut seen, mut lib) }
+        else if e.kind is .File && is_md(e.name) { paths.push(path) }
+    }
+}
+
+priv fn read_note(root: str, path: str) -> Option<Note> needs { std.sys.Fs } {
+    let full = "${root}/${path}"
+    let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .None }
+    if st.len > MAX_BYTES { return .None }
+    let text = std.sys.Fs.read_text(full) catch { _ => return .None }
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    let low = std.text.lower(text)
+    .Some(Note { path: path.clone(), text, low })
+}
+
+/// Folders and files sort together by path, ignoring case.
+pub fn open_library(root: str) -> Library needs { std.sys.Fs } {
+    let lib = Library { root: root.clone() }
+    let paths: Vec<str> = []
+    let seen: u64 = 0
+    scan(root, "", 0, mut paths, mut seen, mut lib)
+    std.sort.sort_by_key(mut paths, { p => std.text.lower(p) })
+    for p in paths {
+        if move read_note(root, p) is .Some(n) { lib.notes.push(move n) } else { lib.skipped += 1 }
+    }
+    lib
+}
+
+pub fn Library.index_of(l: Library, path: str) -> Option<u64> {
+    let want = std.text.lower(path)
+    for i in 0..l.notes.len() { if std.text.lower(l.notes[i].path) == want { return .Some(i) } }
+    .None
+}
+
+/// Joins a relative link to a folder, resolving `.` and `..`. `.None` when it leaves the root.
+pub fn join_rel(dir: str, link: str) -> Option<str> {
+    let parts: Vec<str> = []
+    let whole: str = if link.starts_with("/") { link.clone() } else { "${dir}/${link}" }
+    for seg in whole.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { if parts.is_empty() { return .None }; let _ = parts.pop() catch { NotFound {} => return .None }; continue }
+        parts.push(seg.clone())
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    Web(str)
+    Note { ix: u64, anchor: str }
+    Here { anchor: str }
+    Missing
+}
+
+priv fn cut_hash(s: str) -> (str, str) {
+    let at = s.find("#") catch { NotFound {} => return (s.clone(), "") }
+    (s[0..at].clone(), s[at + 1..s.len()].clone())
+}
+
+pub fn Library.resolve(l: Library, from: str, link: str) -> Target {
+    let low = std.text.ascii_lower_str(link)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") { return .Web(link.clone()) }
+    if link.starts_with("wiki:") {
+        let (name, anchor) = cut_hash(link[5..link.len()].clone())
+        let anchor = slug(anchor)
+        if name.is_empty() { return .Here { anchor } }
+        let want = std.text.lower(slashes(name))
+        if is_md(want) { want = "${dir_of(want)}/${title_of(want)}" }
+        if want.starts_with("/") { want = want[1..want.len()].clone() }
+        for i in 0..l.notes.len() {
+            let p = l.notes[i].path
+            let d = dir_of(p)
+            let bare = std.text.lower(if d.is_empty() { title_of(p) } else { "${d}/${title_of(p)}" })
+            if bare == want || bare.ends_with("/${want}") { return .Note { ix: i, anchor } }
+        }
+        return .Missing
+    }
+    let (path, anchor) = cut_hash(link)
+    if path.is_empty() { return .Here { anchor: std.text.lower(anchor) } }
+    let plain: str = ""
+    std.url.decode_component(path, mut plain) catch { std.Malformed { .. } => { plain = path.clone() } }
+    let .Some(full) = join_rel(dir_of(from), slashes(plain)) else { return .Missing }
+    if l.index_of(full) is .Some(ix) { return .Note { ix, anchor: std.text.lower(anchor) } }
+    if l.index_of("${full}.md") is .Some(ix) { return .Note { ix, anchor: std.text.lower(anchor) } }
+    .Missing
+}
+
+/// Every link in the document, table cells included.
+pub fn links_of(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in d.blocks {
+        for s in b.segs { if !s.link.is_empty() { out.push(s.link.clone()) } }
+        for r in b.rows { for c in r.cells { for s in c { if !s.link.is_empty() { out.push(s.link.clone()) } } } }
+    }
+    out
+}
+
+/// For each note, the notes that link to it.
+pub fn Library.backlinks(l: Library) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _i in 0..l.notes.len() { out.push([]) }
+    for i in 0..l.notes.len() {
+        if !l.notes[i].text.contains("](") && !l.notes[i].text.contains("[[") && !l.notes[i].text.contains("]:") { continue }
+        for link in links_of(parse(l.notes[i].text)) {
+            if l.resolve(l.notes[i].path, link) is .Note { ix, .. } {
+                if ix != i && !out[ix].contains(i) { out[ix].push(i) }
+            }
+        }
+    }
+    out
+}
+
+pub struct Hit { pub note: u64, pub line: u64, pub text: str }
+
+/// Case-insensitive search, at most `limit` matching lines.
+pub fn Library.search(l: Library, query: str, limit: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return out }
+    for i in 0..l.notes.len() {
+        if !l.notes[i].low.contains(q) { continue }
+        let line: u64 = 1
+        for row in l.notes[i].text.lines() {
+            if std.text.lower(row).contains(q) {
+                if out.len() >= limit { return out }
+                out.push(Hit { note: i, line, text: row.trim() })
+            }
+            line += 1
+        }
+    }
+    out
+}

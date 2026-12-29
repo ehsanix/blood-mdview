@@ -1,0 +1,63 @@
+namespace bloodview
+
+test "paragraph styles, links and code become runs" {
+    let d = parse("Hi **bold** *it* `c` [x](a.md) ~~no~~\n")
+    assert d.blocks.len() == 1
+    let s = d.blocks[0].segs
+    assert s[1].text == "bold" && s[1].bold
+    assert s[3].text == "it" && s[3].ital
+    assert s[5].text == "c" && s[5].code
+    assert s[7].text == "x" && s[7].link == "a.md"
+    assert s[9].text == "no" && s[9].strike
+}
+
+test "wikilinks with alias, heading and none" {
+    let d = parse("See [[Note]], [[a/b|Label]] and [[N#H]] but not [[]] or `[[code]]`.\n")
+    let links: Vec<str> = []
+    for s in d.blocks[0].segs { if !s.link.is_empty() { links.push("${s.link}=${s.text}") } }
+    assert links.len() == 3
+    assert links[0] == "wiki:Note=Note"
+    assert links[1] == "wiki:a/b=Label"
+    assert links[2] == "wiki:N#H=N#H"
+}
+
+test "nested lists keep depth, numbers and tasks" {
+    let d = parse("- a\n  - b\n- [x] c\n- [ ] d\n\n3. three\n4. four\n\nend\n")
+    assert d.blocks.len() == 7
+    assert d.blocks[0].indent == 1 && d.blocks[1].indent == 2 && d.blocks[2].indent == 1
+    assert d.blocks[2].marker == "\u{2611}" && d.blocks[3].marker == "\u{2610}"
+    assert d.blocks[4].marker == "3." && d.blocks[5].marker == "4."
+    assert d.blocks[6].indent == 0 && d.blocks[6].marker == ""
+}
+
+test "tables keep alignment and pad short rows" {
+    let d = parse("| A | B |\n|:-:|--:|\n| 1 | `x\\|y` |\n| 2 |\n")
+    let t = d.blocks[0]
+    assert t.kind == Kind.Table && t.rows.len() == 3
+    assert t.sides[0] == Side.Center && t.sides[1] == Side.End
+    assert t.rows[1].cells[1][0].text == "x|y"
+    assert t.rows[2].cells.len() == 2
+}
+
+test "frontmatter is separated and lines are counted from the file start" {
+    let d = parse("---\ntitle: T\n---\n# Head\n\ntext\n")
+    assert d.blocks[0].lang == "properties" && d.blocks[0].text == "title: T"
+    assert d.blocks[1].kind == Kind.Heading && d.blocks[1].line == 4
+    assert d.blocks[2].line == 6
+}
+
+test "a rule at the top is not frontmatter" {
+    let d = parse("---\n\nno end\n")
+    assert d.blocks[0].kind == Kind.Rule
+}
+
+test "quotes, code and empty input" {
+    let d = parse("> q\n>\n> > deep\n\n```rust\nlet x = 1\n```\n")
+    assert d.blocks[0].quote == 1 && d.blocks[1].quote == 2
+    assert d.blocks[2].quote == 0 && d.blocks[2].lang == "rust"
+    assert parse("").blocks.len() == 0
+}
+
+test "heading anchors" {
+    assert slug("Hello, World 2!") == "hello-world-2"
+}

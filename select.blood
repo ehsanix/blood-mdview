@@ -1,0 +1,193 @@
+namespace bloodview
+
+/// A place in the laid-out page: a block, one drawn row inside it, and a byte offset in that row.
+/// `x` is the distance from the text's left edge, kept so drawing needs no measuring. It only matters
+/// inside a bit: at a bit's ends the bit itself knows the place.
+@derive(Copy)
+pub struct Pos { pub b: u64, pub part: u64, pub at: u64, pub x: f32 }
+
+/// Selected text runs from `anchor`, where the mouse went down, to `head`.
+@derive(Copy)
+pub struct Sel { pub anchor: Pos, pub head: Pos }
+
+pub fn Pos.before(a: Pos, b: Pos) -> bool {
+    if a.b != b.b { return a.b < b.b }
+    if a.part != b.part { return a.part < b.part }
+    a.at < b.at
+}
+
+pub fn Sel.start(s: Sel) -> Pos { if s.head.before(s.anchor) { s.head } else { s.anchor } }
+pub fn Sel.end(s: Sel) -> Pos { if s.head.before(s.anchor) { s.anchor } else { s.head } }
+pub fn Sel.is_empty(s: Sel) -> bool { !s.anchor.before(s.head) && !s.head.before(s.anchor) }
+
+/// Table rows are numbered by row, then column, then line, so parts sort in reading order.
+pub fn cell_part(r: u64, c: u64, line: u64) -> u64 { r * 0x100000000u64 + c * 0x100000u64 + line }
+pub fn part_row(p: u64) -> u64 { p / 0x100000000u64 }
+pub fn part_col(p: u64) -> u64 { (p % 0x100000000u64) / 0x100000u64 }
+pub fn part_line(p: u64) -> u64 { p % 0x100000u64 }
+
+/// Every row of a block in reading order. A cell without text still counts, so columns stay in place.
+pub fn parts_of(l: Laid) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.lines.len() { out.push(i) }
+    for i in 0..l.code.len() { out.push(i) }
+    for r in 0..l.rows.len() {
+        for c in 0..l.rows[r].cells.len() {
+            let n = std.num.max(l.rows[r].cells[c].lines.len(), 1)
+            for i in 0..n { out.push(cell_part(r, c, i)) }
+        }
+    }
+    out
+}
+
+/// The drawn line at `part`, or an empty one for an empty cell or a stale place.
+pub fn line_at(l: Laid, part: u64) -> Line {
+    if part < l.code.len() { return l.code[part].clone() }
+    if l.rows.len() > 0 {
+        let r = part_row(part)
+        let c = part_col(part)
+        let i = part_line(part)
+        if r < l.rows.len() && c < l.rows[r].cells.len() && i < l.rows[r].cells[c].lines.len() { return l.rows[r].cells[c].lines[i].clone() }
+        return Line {}
+    }
+    if part < l.lines.len() { l.lines[part].clone() } else { Line {} }
+}
+
+pub fn part_text(l: Laid, part: u64) -> str {
+    let out: str = ""
+    for f in line_at(l, part).frags { out.push(f.text) }
+    out
+}
+
+pub fn Line.width(l: Line) -> f32 {
+    let w: f32 = 0.0
+    for b in l.bits { w += b.w }
+    w
+}
+
+/// Adds a stretch, joining it to the one before when they touch.
+priv fn push_span(mut out: Vec<(f32, f32)>, a: f32, b: f32) {
+    if b <= a { return }
+    let n = out.len()
+    if n > 0 {
+        let (l, r) = out[n - 1]
+        if a <= r + 0.01 { out[n - 1] = (l, b); return }
+    }
+    out.push((a, b))
+}
+
+/// The highlighted stretches of one row, as left and right edges from the text's left edge.
+/// Text that mixes directions can need more than one.
+pub fn spans_in(sel: Option<Sel>, b: u64, part: u64, line: Line) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let .Some(s) = sel else { return out }
+    if s.is_empty() { return out }
+    let from = s.start()
+    let to = s.end()
+    if b < from.b || (b == from.b && part < from.part) || b > to.b || (b == to.b && part > to.part) { return out }
+    let first = from.b == b && from.part == part
+    let last = to.b == b && to.part == part
+    // A row whose end is included shows a little extra, which also makes empty rows visible.
+    if !last && line.rtl { out.push((-6.0, 0.0)) }
+    for t in line.bits {
+        if (first && from.at >= t.to) || (last && to.at <= t.from) { continue }
+        let a = if t.rtl { t.x + t.w } else { t.x }
+        let z = if t.rtl { t.x } else { t.x + t.w }
+        if first && from.at > t.from { a = from.x }
+        if last && to.at < t.to { z = to.x }
+        push_span(mut out, std.num.min(a, z), std.num.max(a, z))
+    }
+    if !last && !line.rtl { let w = line.width(); push_span(mut out, w, w + 6.0) }
+    out
+}
+
+/// The word, run of spaces or single sign around byte `at`.
+pub fn word_around(text: str, at: u64) -> (u64, u64) {
+    let n = text.len()
+    if n == 0 { return (0, 0) }
+    let p = text.floor_char_boundary(if at >= n { n - 1 } else { at })
+    let kind = kind_at(text, p)
+    let to = p + std.text.decode_char(text, p).len
+    if kind == 0 { return (p, to) }
+    let from = p
+    while from > 0 {
+        let q = text.floor_char_boundary(from - 1)
+        if kind_at(text, q) != kind { break }
+        from = q
+    }
+    while to < n && kind_at(text, to) == kind { to += std.text.decode_char(text, to).len }
+    (from, to)
+}
+
+/// 0 for a sign, 1 for a space, 2 for part of a word. The half-space (U+200C) is part of a Persian word.
+priv fn kind_at(text: str, at: u64) -> u64 {
+    let ch: u32 = std.text.decode_char(text, at).c
+    if ch == 0x20 || ch == 0x09 || ch == 0xa0 { return 1 }
+    if ch == 0x5f || (ch >= 0x30 && ch <= 0x39) || (ch >= 0x61 && ch <= 0x7a) || (ch >= 0x41 && ch <= 0x5a) { return 2 }
+    if ch < 0x80 || ch == 0xab || ch == 0xbb { return 0 }
+    // Arabic comma, semicolon, question mark and full stop, then dashes, curly quotes and the like.
+    if ch == 0x60c || ch == 0x61b || ch == 0x61f || ch == 0x6d4 || (ch >= 0x2010 && ch <= 0x2027) || (ch >= 0x2030 && ch <= 0x205e) { return 0 }
+    2
+}
+
+/// What goes between a row and the next one when copied.
+priv fn joint(l: Laid, part: u64, next: u64) -> str {
+    if l.rows.len() > 0 {
+        if part_row(part) != part_row(next) { return "\n" }
+        if part_col(part) != part_col(next) { return "\t" }
+    }
+    line_at(l, part).brk
+}
+
+/// The selected text without Markdown signs. Lines that were only wrapped to fit are joined again.
+pub fn copy_text(d: Doc, laid: Vec<Laid>, s: Sel) -> str {
+    let out: str = ""
+    let from = s.start()
+    let to = s.end()
+    let prev: Option<u64> = .None
+    let b = from.b
+    while b <= to.b && b < laid.len() && b < d.blocks.len() {
+        let i = b
+        b += 1
+        let parts = parts_of(laid[i])
+        if parts.is_empty() { continue }
+        if prev is .Some(p) {
+            let list = d.blocks[p].indent > 0 && d.blocks[i].indent > 0 && d.blocks[p].tight && d.blocks[i].tight
+            out.push(if list { "\n" } else { "\n\n" })
+        }
+        prev = .Some(i)
+        let whole = i > from.b || (from.part == parts[0] && from.at == 0 && to.b > from.b)
+        if whole && !d.blocks[i].marker.is_empty() {
+            out.push(std.text.repeat("  ", d.blocks[i].indent - 1))
+            out.push(d.blocks[i].marker)
+            out.push(" ")
+        }
+        for k in 0..parts.len() {
+            let p = parts[k]
+            if (i == from.b && p < from.part) || (i == to.b && p > to.part) { continue }
+            let text = part_text(laid[i], p)
+            let lo = if i == from.b && p == from.part { std.num.min(from.at, text.len()) } else { 0 }
+            let hi = if i == to.b && p == to.part { std.num.min(to.at, text.len()) } else { text.len() }
+            if lo < hi { out.push(text[lo..hi]) }
+            let last = k + 1 == parts.len() || (i == to.b && p == to.part)
+            if !last { out.push(joint(laid[i], p, parts[k + 1])) }
+        }
+    }
+    out
+}
+
+/// From the first to the last place in blocks `a..=b`, or nothing when they hold no text.
+pub fn select_blocks(laid: Vec<Laid>, a: u64, b: u64) -> Option<Sel> {
+    let first: Option<Pos> = .None
+    let last: Option<Pos> = .None
+    for i in a..std.num.min(b + 1, laid.len()) {
+        let parts = parts_of(laid[i])
+        if parts.is_empty() { continue }
+        if first is .None { first = .Some(Pos { b: i, part: parts[0], at: 0, x: 0.0 }) }
+        let p = parts[parts.len() - 1]
+        last = .Some(Pos { b: i, part: p, at: part_text(laid[i], p).len(), x: 0.0 })
+    }
+    let .Some(from) = first else { return .None }
+    let .Some(to) = last else { return .None }
+    .Some(Sel { anchor: from, head: to })
+}

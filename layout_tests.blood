@@ -1,0 +1,47 @@
+namespace bloodview
+
+priv fn joined(l: Line) -> str {
+    let out: str = ""
+    for f in l.frags { out.push(f.text) }
+    out
+}
+
+test "words wrap and spaces at a break are dropped" {
+    // Unmeasured characters are 0.6 em, so 10 characters at 10pt are 60 wide.
+    let segs: Vec<Seg> = [Seg { text: "aaaa bbbb cccc" }]
+    let ls = wrap(segs, false, 10.0, 60.0, Widths.new(), false)
+    assert ls.len() == 2
+    assert joined(ls[0]) == "aaaa bbbb" && joined(ls[1]) == "cccc"
+}
+
+test "a word made of two runs stays together" {
+    let segs: Vec<Seg> = [Seg { text: "aaaaaa " }, Seg { text: "bold", bold: true }, Seg { text: "," }]
+    let ls = wrap(segs, false, 10.0, 66.0, Widths.new(), false)
+    assert ls.len() == 2 && joined(ls[1]) == "bold,"
+}
+
+test "long words and hard breaks" {
+    let ls = wrap([Seg { text: "日本語日本語\nx" }], false, 10.0, 18.5, Widths.new(), false)
+    assert ls.len() == 3 && joined(ls[0]) == "日本語" && joined(ls[2]) == "x"
+}
+
+test "code rows keep blank lines and split long ones" {
+    let r = code_rows("ab\n\n\tcd\nlonglonglong\n", 6)
+    assert r.len() == 5
+    assert joined(r[1]) == "" && joined(r[2]) == "    cd" && joined(r[3]) == "longlo" && joined(r[4]) == "nglong"
+}
+
+test "wide tables shrink to the page" {
+    let d = parse("| a | b |\n|---|---|\n| x | ${std.text.repeat("word ", 100)} |\n")
+    let l = lay_out(d, 400.0, 1.0, Widths.new())
+    assert l[0].cols[0] + l[0].cols[1] <= 401.0
+    assert l[0].rows[1].cells[1].lines.len() > 5
+}
+
+test "long code breaks after a space" {
+    let rows = code_rows("let total = first + second", 14)
+    assert rows.len() == 2
+    assert joined(rows[0]) == "let total = "
+    assert joined(rows[1]) == "first + second"
+    assert code_rows("abcdefghij", 4).len() == 3
+}

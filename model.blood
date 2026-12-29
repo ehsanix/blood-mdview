@@ -1,0 +1,293 @@
+namespace bloodview
+
+/// One run of text with a single look. `link` is empty, a Markdown destination, or `wiki:<target>`.
+@derive(Eq, Show)
+pub struct Seg {
+    pub text: str
+    pub bold: bool = false
+    pub ital: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    pub link: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Heading, Code, Rule, Table }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Start, Center, End }
+
+pub struct Row { pub cells: Vec<Vec<Seg>> }
+
+/// One block of the document, already flattened: nesting is kept as `indent` and `quote` depth.
+pub struct Block {
+    pub kind: Kind
+    pub level: u64 = 0
+    pub quote: u64 = 0
+    pub indent: u64 = 0
+    pub marker: str = ""
+    pub tight: bool = false
+    pub segs: Vec<Seg> = []
+    pub text: str = ""
+    pub lang: str = ""
+    pub rows: Vec<Row> = []
+    pub sides: Vec<Side> = []
+    /// First source line, counted from 1.
+    pub line: u64 = 1
+}
+
+pub struct Doc {
+    pub blocks: Vec<Block> = []
+    pub words: u64 = 0
+}
+
+priv fn same_look(a: Seg, b: Seg) -> bool {
+    a.bold == b.bold && a.ital == b.ital && a.code == b.code && a.strike == b.strike && a.link == b.link
+}
+
+/// Appends `s`, joining it to the previous run when both look the same.
+priv fn push_seg(mut out: Vec<Seg>, move s: Seg) {
+    if s.text.is_empty() { return }
+    let n = out.len()
+    if n > 0 && same_look(out[n - 1], s) {
+        out[n - 1].text.push(s.text)
+        return
+    }
+    out.push(move s)
+}
+
+/// Splits `[[target]]`, `[[target|label]]` and `[[target#heading]]` out of plain runs.
+pub fn split_wiki(segs: Vec<Seg>) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in segs {
+        if s.code || !s.link.is_empty() { out.push(s.clone()); continue }
+        let at: u64 = 0
+        let n = s.text.len()
+        while at < n {
+            let open = s.text.find_from("[[", at) catch { NotFound {} => n }
+            if open >= n { break }
+            let close = s.text.find_from("]]", open + 2) catch { NotFound {} => n }
+            if close >= n { break }
+            let body: str = s.text[open + 2..close].clone()
+            if body.trim().is_empty() || body.contains("\n") || body.contains("[") {
+                push_seg(mut out, Seg { text: s.text[at..open + 2].clone(), ..s.clone() })
+                at = open + 2
+                continue
+            }
+            push_seg(mut out, Seg { text: s.text[at..open].clone(), ..s.clone() })
+            let bar = body.find("|") catch { NotFound {} => body.len() }
+            let target: str = body[0..bar].clone()
+            let label: str = if bar < body.len() { body[bar + 1..body.len()].clone() } else { target.clone() }
+            push_seg(mut out, Seg { text: label, link: "wiki:${target.trim()}", ..s.clone() })
+            at = close + 2
+        }
+        if at < n { push_seg(mut out, Seg { text: s.text[at..n].clone(), ..s.clone() }) }
+    }
+    out
+}
+
+/// The mutable part of inline parsing: which styles are open.
+@derive(Copy)
+priv struct Open { bold: u64 = 0, ital: u64 = 0, strike: u64 = 0, image: bool = false }
+
+priv fn on_inline(ev: md.Inline, mut st: Open, mut link: str, mut out: Vec<Seg>) {
+    let look = Seg { text: "", bold: st.bold > 0, ital: st.ital > 0, strike: st.strike > 0, link: link.clone() }
+    match ev {
+        .Text { text } => push_seg(mut out, Seg { text: std.text.from_utf8_lossy(text), ..look })
+        .Html { text } => {
+            let t: str = std.text.from_utf8_lossy(text)
+            let low = std.text.ascii_lower_str(t)
+            if low.starts_with("<br") { push_seg(mut out, Seg { text: "\n", ..look }) }
+        }
+        .Code { text } => push_seg(mut out, Seg { text: std.text.from_utf8_lossy(text), code: true, ..look })
+        .Autolink { kind, text, .. } => {
+            let t: str = std.text.from_utf8_lossy(text)
+            let dest: str = match kind {
+                .Email => "mailto:${t}"
+                .Www => "http://${t}"
+                .Uri | .Address => t.clone()
+            }
+            push_seg(mut out, Seg { text: t, link: dest, ..look })
+        }
+        .Open { tag } => match tag { .Em => st.ital += 1, .Strong => st.bold += 1, .Del => st.strike += 1 }
+        .Close { tag } => match tag { .Em => st.ital -= 1, .Strong => st.bold -= 1, .Del => st.strike -= 1 }
+        .Link { dest, .. } => link = std.text.from_utf8_lossy(dest)
+        .EndLink => link = ""
+        .Image { .. } => { st.image = true; push_seg(mut out, Seg { text: "\u{25A3} ", ital: true, ..look }) }
+        .EndImage => st.image = false
+        .Break { kind } => push_seg(mut out, Seg { text: if kind is .Hard { "\n" } else { " " }, ..look })
+    }
+}
+
+priv fn inline_segs(text: [u8], cell: bool, mut inl: md.Inlines) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let st = Open {}
+    let link: str = ""
+    if cell {
+        inl.parse_cell(text, |ev| { on_inline(ev, mut st, mut link, mut out) })
+    } else {
+        inl.parse(text, |ev| { on_inline(ev, mut st, mut link, mut out) })
+    }
+    split_wiki(out)
+}
+
+priv fn side_of(a: md.Align) -> Side {
+    match a { .None | .Left => .Start, .Center => .Center, .Right => .End }
+}
+
+/// Position in the block tree while events arrive.
+priv struct Walk {
+    quote: u64 = 0
+    depth: u64 = 0
+    marker: str = ""
+}
+
+priv fn flush_marker(mut w: Walk, mut out: Vec<Block>, line: u64) {
+    if w.marker.is_empty() { return }
+    let m = std.mem.replace(mut w.marker, "")
+    out.push(Block { kind: .Text, quote: w.quote, indent: w.depth, marker: m, tight: true, line })
+}
+
+priv fn place(mut w: Walk, mut out: Vec<Block>, move b: Block) {
+    b.quote = w.quote
+    b.indent = w.depth
+    b.marker = std.mem.replace(mut w.marker, "")
+    out.push(move b)
+}
+
+/// Counts newlines before `upto`, continuing from an earlier position.
+priv fn advance_line(src: [u8], mut at: u64, mut line: u64, upto: u64) {
+    while at < upto && at < src.len {
+        if src[at] == '\n' { line += 1 }
+        at += 1
+    }
+}
+
+/// End of a leading `---` frontmatter block, or 0 when there is none.
+pub fn front_end(src: str) -> u64 {
+    if !src.starts_with("---\n") && !src.starts_with("---\r\n") { return 0 }
+    let at = src.find("\n") catch { NotFound {} => return 0 }
+    at += 1
+    while at < src.len() {
+        let nl = src.find_from("\n", at) catch { NotFound {} => src.len() }
+        let row: str = src[at..nl].trim()
+        if row == "---" || row == "..." { return if nl < src.len() { nl + 1 } else { nl } }
+        at = nl + 1
+    }
+    0
+}
+
+pub fn parse(src: str) -> Doc {
+    let blocks: Vec<Block> = []
+    let w = Walk {}
+    let skip = front_end(src)
+    let base_line: u64 = 1
+    let base_at: u64 = 0
+    advance_line(src, mut base_at, mut base_line, skip)
+    if skip > 0 {
+        let first = src.find("\n") catch { NotFound {} => 0 }
+        let inner: str = src[first + 1..skip].trim()
+        let stop = inner.len() - 3
+        blocks.push(Block { kind: .Code, text: inner[0..stop].trim(), lang: "properties" })
+    }
+    let body: str = src[skip..src.len()].clone()
+    let bytes: [u8] = body
+    let at: u64 = 0
+    let line = base_line
+    md.parse_events(body, .Gfm, |batch, mut inl| {
+        for i in 0..batch.events.len {
+            advance_line(bytes, mut at, mut line, batch.sources[i].start)
+            match batch.events[i] {
+                .Quote { count } => { flush_marker(mut w, mut blocks, line); w.quote += count }
+                .EndQuote { count } => w.quote -= count
+                .Item { kind, position, task } => {
+                    flush_marker(mut w, mut blocks, line)
+                    if position is .First { .. } { w.depth += 1 }
+                    w.marker = match task {
+                        .Checked => "\u{2611}"
+                        .Unchecked => "\u{2610}"
+                        .None => match kind { .Bullet => "\u{2022}", .Ordered { start } => "${start}." }
+                    }
+                }
+                .EndItem => flush_marker(mut w, mut blocks, line)
+                .EndList { count, .. } => { flush_marker(mut w, mut blocks, line); w.depth -= count }
+                .Heading { level, text } => {
+                    let segs = inline_segs(text.slice(batch.text), false, mut inl)
+                    place(mut w, mut blocks, Block { kind: .Heading, level, segs, line })
+                }
+                .Para { text, .. } => {
+                    let segs = inline_segs(text.slice(batch.text), false, mut inl)
+                    let tight = md.is_tight_para(batch.events, i)
+                    place(mut w, mut blocks, Block { kind: .Text, segs, tight, line })
+                }
+                .Rule => place(mut w, mut blocks, Block { kind: .Rule, line })
+                .Code { info, text } => {
+                    let lang: str = std.text.from_utf8_lossy(info.slice(batch.text))
+                    let body: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                    place(mut w, mut blocks, Block { kind: .Code, text: body, lang: lang.trim(), line })
+                }
+                .Raw { text } => {
+                    let raw: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let t: str = raw.trim()
+                    if !t.starts_with("<!--") { place(mut w, mut blocks, Block { kind: .Code, text: t, lang: "html", line }) }
+                }
+                .Table { text, layout } => {
+                    let tbl = text.slice(batch.text)
+                    let rows: Vec<Row> = []
+                    let sides: Vec<Side> = []
+                    let head: Vec<Vec<Seg>> = []
+                    for c in layout.start..layout.end {
+                        let col = batch.columns[c]
+                        sides.push(side_of(col.align))
+                        head.push(inline_segs(col.cell.slice(tbl), true, mut inl))
+                    }
+                    rows.push(Row { cells: head })
+                    let p = layout.body
+                    let spans: Vec<md.Span> = []
+                    while p < tbl.len {
+                        let nl = std.bytes.find_byte(tbl, p, tbl.len, 10u8)
+                        let raw = tbl[p..nl]
+                        md.split_table_row(raw, mut spans)
+                        let cells: Vec<Vec<Seg>> = []
+                        for k in 0..sides.len() {
+                            cells.push(if k < spans.len() { inline_segs(spans[k].slice(raw), true, mut inl) } else { [] })
+                        }
+                        rows.push(Row { cells })
+                        p = nl + 1
+                    }
+                    place(mut w, mut blocks, Block { kind: .Table, rows, sides, line })
+                }
+            }
+        }
+    })
+    Doc { blocks, words: count_words(body) }
+}
+
+pub fn count_words(s: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for i in 0..s.len() {
+        let space = s.byte(i) <= ' '
+        if !space && !inside { n += 1 }
+        inside = !space
+    }
+    n
+}
+
+pub fn plain(segs: Vec<Seg>) -> str {
+    let out: str = ""
+    for s in segs { out.push(s.text) }
+    out
+}
+
+/// GitHub-style heading anchor: lower case, spaces to `-`, punctuation dropped.
+pub fn slug(title: str) -> str {
+    let low = std.text.lower(title.trim())
+    let out = std.bytes.Bytes.new()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if b == ' ' { out.push_byte('-') }
+        else if b >= 128u8 || b == '-' || b == '_' || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

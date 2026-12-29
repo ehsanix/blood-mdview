@@ -1,0 +1,388 @@
+namespace bloodview
+
+pub const SIDE_W: f32 = 268.0
+pub const PAGE_W: f32 = 740.0
+
+pub fn page_width(vw: f32, side: bool) -> f32 {
+    let room = vw - (if side { SIDE_W } else { 0.0 }) - 96.0
+    std.num.clamp(room, 240.0, PAGE_W)
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+const BG: u32 = 0x17171au32
+const PANEL: u32 = 0x101012u32
+const RAISED: u32 = 0x212126u32
+const EDGE: u32 = 0x2e2e35u32
+const INK: u32 = 0xdddde2u32
+const BRIGHT: u32 = 0xf7f7f9u32
+const DIM: u32 = 0x9a9aa5u32
+const RED: u32 = 0xe5484du32
+const LINK: u32 = 0xff8f8fu32
+const CODE_INK: u32 = 0xf0b8a8u32
+const MARKED: u32 = 0x6b2c35u32
+
+pub fn scroll_id(gen: u64) -> ui.Id { ui.key("root").child("body").child("main").child("doc${gen}") }
+pub fn block_id(gen: u64, b: u64) -> ui.Id { scroll_id(gen).child("center").child("page").child("b${b}") }
+pub fn filter_id() -> ui.Id { ui.key("root").child("body").child("side").child("filter") }
+pub fn query_id() -> ui.Id { ui.key("root").child("body").child("side").child("query") }
+
+priv fn text_style(mut v: ui.View<Msg>, color: u32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face) })
+}
+
+/// Where a line's text starts inside a row `room` wide.
+pub fn line_left(side: Side, room: f32, line: Line) -> f32 {
+    match side { .Start => if line.rtl { std.num.max(room - line.width(), 0.0) } else { 0.0 }, .Center => std.num.max(room - line.width(), 0.0) / 2.0, .End => std.num.max(room - line.width(), 0.0) }
+}
+
+/// Paints the selection behind the row that was just opened.
+priv fn highlight(mut v: ui.View<Msg>, spans: Vec<(f32, f32)>, left: f32, h: f32) {
+    for (a, b) in spans {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a, y: 0.0, w: b - a, h }, fill: rgb(MARKED) })
+    }
+}
+
+priv fn draw_line(mut v: ui.View<Msg>, key: str, ix: u64, line: Line, size: f32, h: f32, color: u32, side: Side, room: f32, spans: Vec<(f32, f32)>) {
+    let justify: ui.Justify = match side { .Start => if line.rtl { .End } else { .Start }, .Center => .Center, .End => .End }
+    // A line of code alone has no larger text to share a baseline with, so center it.
+    let mixed = false
+    for f in line.frags { if !f.code { mixed = true } }
+    v.row_at(key, ix, ui.Box { align: if mixed { .Baseline } else { .Center }, justify, min_h: h }) { mut v =>
+        highlight(mut v, spans, line_left(side, room, line), h)
+        for i in 0..line.bits.len() {
+            let f = line.frags[line.bits[i].frag]
+            let link = !f.link.is_empty()
+            let ink = if link { LINK } else if f.strike { DIM } else if f.code { CODE_INK } else { color }
+            let st = v.style(ui.Style {
+                color: .Some(rgb(ink))
+                hover_color: if link { .Some(rgb(BRIGHT)) } else { .None }
+                bg: if f.code && spans.is_empty() { .Some(rgb(RAISED)) } else { .None }
+                radius: 3.0
+                font: ui.Font.sized(frag_size(size, f.code), f.face)
+                skip_text_measure: true
+            })
+            v.text_box("f${i}", line.shown(line.bits[i]), .Fixed(line.bits[i].w), .Fixed(frag_size(size, f.code) * 1.36), st)
+            if link {
+                v.on_click(.Follow(f.link.clone()))
+                // A drag that starts on a link selects text. A press that barely moves follows the link.
+                v.on_drag { ev =>
+                    match ev.kind {
+                        .Start => .Some(.Press { x: ev.x, y: ev.y, clicks: 1u32, extend: false })
+                        .Move => .Some(.Drag { x: ev.x, y: ev.y })
+                        .End => if ev.dx * ev.dx + ev.dy * ev.dy < 16.0 { .Some(.Follow(f.link.clone())) } else { .Some(.Release) }
+                        .Cancel => .Some(.Release)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_content(mut v: ui.View<Msg>, b: Block, l: Laid, zoom: f32, room: f32, ix: u64, sel: Option<Sel>) {
+    let size = size_for(b.kind, b.level) * zoom
+    match b.kind {
+        .Text | .Heading => {
+            let color = if b.kind is .Heading { BRIGHT } else if b.quote > 0 { DIM } else { INK }
+            v.col("t", ui.Box {}) { mut v =>
+                if b.kind is .Heading { v.describe_heading() }
+                for i in 0..l.lines.len() { draw_line(mut v, "l", i, l.lines[i], size, size * 1.6, color, .Start, room, spans_in(sel, ix, i, l.lines[i])) }
+                if b.kind is .Heading && b.level <= 2 {
+                    v.spacer("hg", .Fill, .Fixed(5.0))
+                    v.rect("hr", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
+                }
+            }
+        }
+        .Rule => v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
+        .Code => {
+            let box = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 6.0, pad: ui.Insets.xy(14.0, 11.0) })
+            let tag = text_style(mut v, DIM, 11.5 * zoom, ui.FACE_REGULAR)
+            v.col("code", ui.Box { style: box }) { mut v =>
+                if !b.lang.is_empty() { v.text("lang", b.lang, tag); v.spacer("lg", .Fill, .Fixed(5.0)) }
+                for i in 0..l.code.len() { draw_line(mut v, "c", i, l.code[i], size, size * 1.45, INK, .Start, 0.0, spans_in(sel, ix, i, l.code[i])) }
+            }
+        }
+        .Table => {
+            let frame = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(EDGE)), radius: 6.0, clip_children: true })
+            let head = v.style(ui.Style { bg: .Some(rgb(RAISED)) })
+            let line = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+            v.col("table", ui.Box { w: .Hug, style: frame }) { mut v =>
+                for r in 0..l.rows.len() {
+                    if r > 0 { v.rect("d${r}", ui.Box { h: .Fixed(1.0), style: line }) }
+                    v.row_at("r", r, ui.Box { w: .Hug, style: if r == 0 { head } else { ui.StyleId.none() } }) { mut v =>
+                        let n = l.rows[r].cells.len()
+                        for k in 0..n {
+                            let c = if l.rtl { n - 1 - k } else { k }
+                            v.col_at("c", c, ui.Box { w: .Fixed(l.cols[c]), pad: ui.Insets.xy(12.0, 5.0) }) { mut v =>
+                                let cell = l.rows[r].cells[c]
+                                for i in 0..cell.lines.len() {
+                                    let spans = spans_in(sel, ix, cell_part(r, c, i), cell.lines[i])
+                                    draw_line(mut v, "l", i, cell.lines[i], size, size * 1.6, if r == 0 { BRIGHT } else { INK }, b.sides[c], l.cols[c] - 24.0, spans)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn gap_above(d: Doc, i: u64) -> f32 {
+    if i == 0 { return 0.0 }
+    let b = d.blocks[i]
+    if b.kind is .Heading { return if b.level <= 2 { 30.0 } else { 22.0 } }
+    let p = d.blocks[i - 1]
+    if b.kind is .Rule || p.kind is .Rule { return 22.0 }
+    if b.indent > 0 && p.indent > 0 && b.tight && p.tight { return 3.0 }
+    14.0
+}
+
+priv fn draw_quotes(mut v: ui.View<Msg>, b: Block, zoom: f32, bar: ui.StyleId, rtl: bool) {
+    for q in 0..b.quote {
+        if rtl { v.spacer("qs${q}", .Fixed(18.0 * zoom - 3.0), .Fixed(1.0)) }
+        v.rect("q${q}", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
+        if !rtl { v.spacer("qs${q}", .Fixed(18.0 * zoom - 3.0), .Fixed(1.0)) }
+    }
+}
+
+priv fn draw_marker(mut v: ui.View<Msg>, b: Block, zoom: f32, size: f32, mark: ui.StyleId, rtl: bool) {
+    if b.indent == 0 { return }
+    let left = (b.indent - 1).to_f32() * 26.0 * zoom
+    if !rtl && left > 0.0 { v.spacer("ind", .Fixed(left), .Fixed(1.0)) }
+    v.row("m", ui.Box { w: .Fixed(26.0 * zoom), align: .Baseline, justify: if rtl { .End } else { .Start }, min_h: size * 1.6 }) { mut v =>
+        if !b.marker.is_empty() { v.text("mt", in_order(b.marker, rtl), mark) }
+    }
+    if rtl && left > 0.0 { v.spacer("ind", .Fixed(left), .Fixed(1.0)) }
+}
+
+priv fn draw_block(mut v: ui.View<Msg>, s: State, i: u64) {
+    let b = s.doc.blocks[i]
+    let l = s.laid[i]
+    let zoom = s.zoom_factor()
+    let gap = gap_above(s.doc, i) * zoom
+    let joined = i > 0 && b.quote > 0 && s.doc.blocks[i - 1].quote > 0
+    let size = size_for(b.kind, b.level) * zoom
+    let bar = v.style(ui.Style { bg: .Some(rgb(RED)), opacity: 0.55 })
+    let mark = text_style(mut v, if b.marker == "\u{2611}" { RED } else { DIM }, 16.0 * zoom, ui.FACE_REGULAR)
+    v.col("b${i}", ui.Box {}) { mut v =>
+        if !joined && gap > 0.0 { v.spacer("gap", .Fill, .Fixed(gap)) }
+        // Quote bars, list sign and text, from the side where reading starts.
+        v.row("in", ui.Box {}) { mut v =>
+            if !l.rtl {
+                draw_quotes(mut v, b, zoom, bar, false)
+                draw_marker(mut v, b, zoom, size, mark, false)
+            }
+            v.col("c", ui.Box { align: if l.rtl && b.kind is .Table { .End } else { .Start } }) { mut v =>
+                if joined && gap > 0.0 { v.spacer("gap", .Fill, .Fixed(gap)) }
+                draw_content(mut v, b, l, zoom, std.num.max(s.laid_width - indent_px(b, zoom), 120.0), i, s.sel)
+            }
+            if l.rtl {
+                draw_marker(mut v, b, zoom, size, mark, true)
+                draw_quotes(mut v, b, zoom, bar, true)
+            }
+        }
+    }
+}
+
+priv fn draw_page(mut v: ui.View<Msg>, s: State) {
+    let row = v.style(ui.Style { bg: .Some(rgb(BG)), hover_bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets.xy(8.0, 5.0), color: .Some(rgb(LINK)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let cap = text_style(mut v, DIM, 13.0, ui.FACE_SEMIBOLD)
+    v.spacer("top", .Fill, .Fixed(34.0))
+    for i in 0..s.doc.blocks.len() { draw_block(mut v, s, i) }
+    if s.cur is .Some(ix) {
+        if s.links_in[ix].len() > 0 {
+            v.spacer("bg", .Fill, .Fixed(44.0))
+            v.rect("br", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }) })
+            v.spacer("bs", .Fill, .Fixed(14.0))
+            v.text("bt", "Linked from", cap)
+            for k in 0..s.links_in[ix].len() {
+                let from = s.links_in[ix][k]
+                v.button_box("bl${k}", on_screen(title_of(s.lib.notes[from].path)), .Hug, .Hug, row, .Show(from))
+            }
+        }
+    }
+    v.spacer("end", .Fill, .Fixed(80.0))
+}
+
+priv fn draw_files(mut v: ui.View<Msg>, s: State) {
+    let q = std.text.lower(s.filter.trim())
+    let folder = text_style(mut v, DIM, 12.0, ui.FACE_SEMIBOLD)
+    let base = ui.Style { color: .Some(rgb(INK)), hover_bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.5, ui.FACE_REGULAR), text_align: .Some(.Left) }
+    let plain_row = v.style(base)
+    let open_row = v.style(ui.Style { bg: .Some(rgb(RAISED)), color: .Some(rgb(BRIGHT)), ..base })
+    let mark = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 1.5 })
+    let shown: u64 = 0
+    // Files at the top of the folder come first, then each subfolder under its own heading.
+    for top in [true, false] {
+        let last: str = ""
+        for i in 0..s.lib.notes.len() {
+            let path = s.lib.notes[i].path
+            let dir = dir_of(path)
+            if dir.is_empty() != top { continue }
+            if !q.is_empty() && !std.text.lower(path).contains(q) { continue }
+            if dir != last {
+                v.spacer("s${i}", .Fill, .Fixed(12.0))
+                v.row("d${i}", ui.Box { pad: ui.Insets.xy(10.0, 3.0) }) { mut v => v.text("n", on_screen(dir), folder) }
+                last = dir
+            }
+            let on = s.cur is .Some(c) && c == i
+            v.row("f${i}", ui.Box { style: if on { open_row } else { plain_row }, align: .Center }) { mut v =>
+                v.on_click(.Show(i))
+                if on { v.rect("on", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: mark }); v.spacer("og", .Fixed(7.0), .Fixed(1.0)) }
+                v.text("n", on_screen(title_of(path)), if on { open_ink(mut v) } else { row_ink(mut v) })
+            }
+            shown += 1
+        }
+    }
+    if shown == 0 && !q.is_empty() { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => v.text("n", "No file names match", folder) } }
+}
+
+priv fn row_ink(mut v: ui.View<Msg>) -> ui.StyleId { text_style(mut v, INK, 13.5, ui.FACE_REGULAR) }
+priv fn open_ink(mut v: ui.View<Msg>) -> ui.StyleId { text_style(mut v, BRIGHT, 13.5, ui.FACE_SEMIBOLD) }
+
+/// Shortens a line to about `max` characters, starting a little before the match.
+pub fn snippet(line: str, query: str, max: u64) -> str {
+    let hit = std.text.lower(line).find(std.text.lower(query.trim())) catch { NotFound {} => 0 }
+    let from = if hit > 14 { line.floor_char_boundary(std.num.min(hit - 14, line.len())) } else { 0 }
+    let to = line.floor_char_boundary(std.num.min(from + max, line.len()))
+    let out: str = if from > 0 { "\u{2026}" } else { "" }
+    out.push(line[from..to])
+    if to < line.len() { out.push("\u{2026}") }
+    out
+}
+
+priv fn draw_hits(mut v: ui.View<Msg>, s: State) {
+    let head = text_style(mut v, BRIGHT, 13.0, ui.FACE_SEMIBOLD)
+    let dim = text_style(mut v, DIM, 12.5, ui.FACE_REGULAR)
+    let row = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets.xy(10.0, 4.0) })
+    if s.query.trim().is_empty() { return }
+    let label: str = if s.hits.is_empty() { "No matches" } else if s.hits.len() >= 300 { "First 300 matches" } else { "${s.hits.len()} matching lines" }
+    v.row("count", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("n", label, dim) }
+    for i in 0..s.hits.len() {
+        let h = s.hits[i]
+        if i == 0 || s.hits[i - 1].note != h.note {
+            v.row("h${i}", ui.Box { pad: ui.Insets.xy(10.0, 5.0) }) { mut v => v.text("n", on_screen(title_of(s.lib.notes[h.note].path)), head) }
+        }
+        v.row("r${i}", ui.Box { style: row }) { mut v =>
+            v.on_click(.Hit(i))
+            v.text("n", on_screen(snippet(h.text, s.query, 34)), dim)
+        }
+    }
+}
+
+priv fn keys(mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'o' }, ctrl, .PickFile)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .PickFolder)
+    v.key(.Char { ch: 'p' }, ctrl, .Files)
+    v.key(.Char { ch: 'f' }, ctrl, .Find)
+    v.key(.Char { ch: 'b' }, ctrl, .ToggleSide)
+    v.key(.Char { ch: 'r' }, ctrl, .Reload)
+    v.key(.F { n: 5 }, ui.Mods {}, .Reload)
+    v.key(.Char { ch: '=' }, ctrl, .Zoom(10))
+    v.key(.Char { ch: '-' }, ctrl, .Zoom(-10))
+    v.key(.Char { ch: '0' }, ctrl, .Zoom(0))
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.Char { ch: 'c' }, ctrl, .Copy)
+    v.key(.Char { ch: 'a' }, ctrl, .SelectAll)
+    v.key(.Escape, ui.Mods {}, .Clear)
+    v.key(.Up, ui.Mods {}, .Scroll(-60))
+    v.key(.Down, ui.Mods {}, .Scroll(60))
+    v.key(.PageUp, ui.Mods {}, .Scroll(-500))
+    v.key(.PageDown, ui.Mods {}, .Scroll(500))
+    v.key(.Home, ui.Mods {}, .Scroll(-10000000))
+    v.key(.End, ui.Mods {}, .Scroll(10000000))
+}
+
+priv fn bar_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(if on { INK } else { 0x55555eu32 })), hover_bg: if on { .Some(rgb(RAISED)) } else { .Some(rgb(PANEL)) }
+        bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    v.button_box(key, label, .Hug, .Hug, st, move msg)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)) })
+    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 6.0) })
+    let side = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.all(8.0) })
+    let field = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(9.0, 4.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let edge = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+    let dim = text_style(mut v, DIM, 13.0, ui.FACE_REGULAR)
+    let big = text_style(mut v, BRIGHT, 26.0, ui.FACE_SEMIBOLD)
+    let warn = text_style(mut v, LINK, 13.0, ui.FACE_REGULAR)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        keys(mut v)
+        v.row("bar", ui.Box { style: bar, gap: 2.0, align: .Center }) { mut v =>
+            bar_button(mut v, "side", if s.side { "Hide sidebar" } else { "Show sidebar" }, true, .ToggleSide)
+            bar_button(mut v, "back", "Back", !s.back.is_empty(), .Back)
+            bar_button(mut v, "fwd", "Forward", !s.forward.is_empty(), .Forward)
+            v.spacer("g", .Fixed(10.0), .Fixed(1.0))
+            v.text("path", in_order(s.path(), false), dim)
+            v.space()
+            bar_button(mut v, "file", "Open file", true, .PickFile)
+            bar_button(mut v, "folder", "Open folder", true, .PickFolder)
+        }
+        v.rect("e1", ui.Box { h: .Fixed(1.0), style: edge })
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            if s.side {
+                v.col("side", ui.Box { w: .Fixed(SIDE_W - 1.0), h: .Fill, style: side, gap: 6.0 }) { mut v =>
+                    v.row("tabs", ui.Box { gap: 2.0 }) { mut v =>
+                        let files = s.panel is .Files
+                        bar_button(mut v, "tf", if files { "\u{2022} Files" } else { "Files" }, true, .Files)
+                        bar_button(mut v, "ts", if files { "Search" } else { "\u{2022} Search" }, true, .Find)
+                    }
+                    if s.panel is .Files {
+                        v.field("filter", "Filter file names", s.filter, ui.FieldSpec { style: field }) { move t => .Filter(move t) }
+                        v.scroll("files", ui.Box { h: .Fill }) { mut v => draw_files(mut v, s) }
+                    } else {
+                        v.field("query", "Search all files", s.query, ui.FieldSpec { style: field }) { move t => .Query(move t) }
+                        v.scroll("hits", ui.Box { h: .Fill }) { mut v => draw_hits(mut v, s) }
+                    }
+                }
+                v.rect("e2", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+            }
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                if s.cur is .None {
+                    v.col("empty", ui.Box { h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("t", "Bloodview", big)
+                        v.text("d", "Open a Markdown file or a folder of notes.", dim)
+                        v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                            ui.kit.button(mut v, "of", "Open file", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .PickFile)
+                            ui.kit.button(mut v, "od", "Open folder", ui.kit.ButtonStyle {}, .Dark, .PickFolder)
+                        }
+                    }
+                } else {
+                    v.scroll("doc${s.gen}", ui.Box { h: .Fill }) { mut v =>
+                        v.col("center", ui.Box { align: .Center }) { mut v =>
+                            v.col("page", ui.Box { w: .Fixed(s.laid_width) }) { mut v => draw_page(mut v, s) }
+                        }
+                        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+                            let x = e.rect.x + e.x
+                            let y = e.rect.y + e.y
+                            match e.kind {
+                                .Down { button: .Left, clicks } => .Send(.Press { x, y, clicks, extend: e.mods.shift })
+                                .Move => if s.hold is .Dragging { .Send(.Drag { x, y }) } else if !s.over { .Send(.Over(true)) } else { .Pass }
+                                .Up { .. } => .Send(.Release)
+                                .Cancel => .Send(.Release)
+                                .Leave => if s.over { .Send(.Over(false)) } else { .Pass }
+                                _ => .Pass
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.rect("e3", ui.Box { h: .Fixed(1.0), style: edge })
+        v.row("status", ui.Box { style: bar, gap: 16.0, min_h: 30.0, align: .Center }) { mut v =>
+            let mins = (s.doc.words + 199) / 200
+            if s.cur is .Some(_) { v.text("w", "${s.doc.words} words, ${mins} min read", dim) }
+            if !s.notice.is_empty() { v.text("n", in_order(s.notice, false), warn) }
+            v.space()
+            if s.has_selection() { bar_button(mut v, "copy", if s.copied { "Copied" } else { "Copy selected text" }, true, .Copy) }
+            if s.zoom != 100 { v.text("z", "${s.zoom}%", dim) }
+        }
+    }
+}
