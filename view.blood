@@ -286,24 +286,31 @@ priv fn draw_hits(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// A shortcut on a letter key. On a Mac, Blood reports the letter of the current keyboard, so with
+/// the Persian keyboard the same key gives a Persian letter. On Windows that can happen for the digits.
+priv fn letter(mut v: ui.View<Msg>, latin: u32, persian: u32, mods: ui.Mods, msg: Msg) {
+    v.key(.Char { ch: latin }, mods, msg.clone())
+    v.key(.Char { ch: persian }, mods, msg.clone())
+}
+
 priv fn keys(mut v: ui.View<Msg>, s: State) {
     let ctrl = ui.Mods { cmd: true }
-    v.key(.Char { ch: 'o' }, ctrl, .PickFile)
-    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .PickFolder)
-    v.key(.Char { ch: 'p' }, ctrl, .Files)
-    v.key(.Char { ch: 'f' }, ctrl, .Find)
-    v.key(.Char { ch: 'b' }, ctrl, .ToggleSide)
-    v.key(.Char { ch: 'r' }, ctrl, .Reload)
+    letter(mut v, 'o', 0x62e, ctrl, .PickFile)
+    letter(mut v, 'o', 0x62e, ui.Mods { cmd: true, shift: true }, .PickFolder)
+    letter(mut v, 'p', 0x62d, ctrl, .Files)
+    letter(mut v, 'f', 0x628, ctrl, .Find)
+    letter(mut v, 'b', 0x630, ctrl, .ToggleSide)
+    letter(mut v, 'r', 0x642, ctrl, .Reload)
     v.key(.F { n: 5 }, ui.Mods {}, .Reload)
     v.key(.Char { ch: '=' }, ctrl, .Zoom(10))
     v.key(.Char { ch: '-' }, ctrl, .Zoom(-10))
-    v.key(.Char { ch: '0' }, ctrl, .Zoom(0))
+    letter(mut v, '0', 0x6f0, ctrl, .Zoom(0))
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     if s.full {
-        v.key(.Char { ch: 's' }, ctrl, .Save)
-        v.key(.Char { ch: 'n' }, ctrl, .NewFile)
-        v.key(.Char { ch: 'e' }, ctrl, .TogglePane)
+        letter(mut v, 's', 0x633, ctrl, .Save)
+        letter(mut v, 'n', 0x62f, ctrl, .NewFile)
+        letter(mut v, 'e', 0x62b, ctrl, .TogglePane)
     }
     v.key(.Char { ch: 'c' }, ctrl, .Copy)
     v.key(.Char { ch: 'a' }, ctrl, .SelectAll)

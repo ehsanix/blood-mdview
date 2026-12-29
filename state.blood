@@ -103,6 +103,15 @@ pub fn State.load(mut s: State, ix: u64) {
     }
 }
 
+/// The keyboard goes back to the editor after a question or a press on a button.
+pub fn State.back_to_editor(mut s: State) { if s.editing() { s.ask = .FocusEditor } }
+
+/// Folder of the open note.
+pub fn State.folder(s: State) -> str {
+    let sub = dir_of(s.path())
+    if sub.is_empty() { s.lib.root.clone() } else { "${s.lib.root}/${sub}" }
+}
+
 /// Whether a message would replace the text in the editor.
 pub fn State.leaves(s: State, msg: Msg) -> bool {
     let .Some(now) = s.cur else { return false }

@@ -17,9 +17,11 @@ pub layer Dialogs: Question needs { Desk } {
     fn ask(kind: i32, name: str) -> i32 { Desk.ask(kind, name) }
 }
 
-/// Shows the system's file window: 0 opens a file, 1 opens a folder, 2 names a new file.
-priv fn pick(kind: i32) -> Option<str> needs { Desk } {
+/// Shows the system's file window: 0 opens a file, 1 opens a folder, 2 names a new file in `folder`.
+priv fn pick(kind: i32, folder: str = "") -> Option<str> needs { Desk } {
+    // The buffer brings the folder in and the answer out.
     let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    if folder.len() < 8192 { for i in 0..folder.len() { buf[i] = folder.byte(i) } }
     let n = Desk.pick(kind, mut buf.items.slice_mut(0, 8192))
     if n <= 0 { return .None }
     .Some(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
@@ -30,11 +32,11 @@ priv fn ask(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Desk, Question, std.sy
         .None => {}
         .PickFile => if pick(0) is .Some(p) && may_leave(mut s) { s.open_path(p) }
         .PickFolder => if pick(1) is .Some(p) && may_leave(mut s) { s.open_path(p) }
-        .NewFile => if pick(2) is .Some(p) && may_leave(mut s) { new_file(mut s, slashes(p)) }
+        .NewFile => if pick(2, s.folder()) is .Some(p) && may_leave(mut s) { new_file(mut s, slashes(p)) }
         .Url(u) => if Desk.open_url(u) != 0 { s.notice = "Could not open ${u}" }
         .FocusFilter => cmds.focus(filter_id())
         .FocusQuery => cmds.focus(query_id())
-        .FocusEditor => {}
+        .FocusEditor => s.ask = .FocusEditor
     }
     // Opening a note asks for the editor itself, also after one of the steps above.
     if s.ask is .FocusEditor { s.ask = .None; cmds.focus(ed_id()) }
@@ -63,7 +65,9 @@ pub fn save(mut s: State) -> bool needs { Question, std.sys.Fs } {
 /// Asks what to do with unsaved changes. False means: stay here.
 priv fn may_leave(mut s: State) -> bool needs { Question, std.sys.Fs } {
     if !s.ed.dirty() { return true }
-    match Question.ask(0, s.path()) { 1 => save(mut s), 2 => true, _ => false }
+    let go = match Question.ask(0, s.path()) { 1 => save(mut s), 2 => true, _ => false }
+    if !go { s.back_to_editor() }
+    go
 }
 
 /// Creates an empty note and opens it. A file that already exists is only opened.
@@ -467,6 +471,8 @@ priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, Question, std.
             r.sh.on_close(.Close)
             r.sh.on_quit(.Close)
         }
+        // A note opened at the start has no message yet that would bring the keyboard to the editor.
+        if s.ask is .FocusEditor { r.sh.at("focus", 1u64, .Release) }
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
@@ -538,7 +544,7 @@ priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, Question, std.
                         sink.after(std.time.millis(60), .Preview)
                     }
                     if !settling && !pointing && !typing {
-                        if msg is .Save { let _ = save(mut s) }
+                        if msg is .Save { let _ = save(mut s); s.back_to_editor() }
                         else if !s.ed.dirty() || !s.leaves(msg) || may_leave(mut s) {
                             if msg is .Close { sink.quit() }
                             update(mut s, move msg)

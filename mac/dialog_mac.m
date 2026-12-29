@@ -11,7 +11,7 @@ static void on_main(dispatch_block_t work) {
 }
 
 // Shows the Mac picker: 0 opens a file, 1 opens a folder, 2 names a new file. Writes the chosen UTF-8 path to `out`.
-// Returns its length, 0 when cancelled, or -1 on failure.
+// For kind 2, `out` holds the folder to start in. Returns the length, 0 when cancelled, or -1 on failure.
 int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
     if (NSApp == nil) return -1;
     __block int32_t result = -1;
@@ -21,6 +21,8 @@ int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
             if (kind == 2) {
                 panel = [NSSavePanel savePanel];
                 panel.nameFieldStringValue = @"Untitled.md";
+                NSString *dir = [NSString stringWithUTF8String:(const char *)out];
+                if (dir.length > 0) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
                 UTType *md = [UTType typeWithFilenameExtension:@"md"];
                 if (md) panel.allowedContentTypes = @[ md ];
             } else {
