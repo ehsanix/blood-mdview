@@ -141,7 +141,11 @@ pub fn arrange(mut line: Line, rtl: bool) {
     while i < n {
         let j = i + 1
         while j < n && levels[j] == levels[i] && owner[j] == owner[i] { j += 1 }
-        runs.push(ui.tokens.BidiRun { start: i, len: j - i, level: levels[i] })
+        // The Mac drops a space at the end of a right-to-left stretch, so it becomes a stretch of its own.
+        let cut = j
+        if levels[i] % 2 == 1 { while cut > i && text.byte(stops[cut - 1]) == ' ' { cut -= 1 } }
+        if cut > i { runs.push(ui.tokens.BidiRun { start: i, len: cut - i, level: levels[i] }) }
+        if cut < j { runs.push(ui.tokens.BidiRun { start: cut, len: j - cut, level: levels[i] }) }
         i = j
     }
     ui.tokens.bidi_reorder_runs_in_place(mut runs)

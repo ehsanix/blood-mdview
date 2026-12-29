@@ -42,8 +42,9 @@ test "bits cover the whole line once, and split where the look changes" {
     let total: u64 = 0
     for b in l.bits { total += b.to - b.from }
     assert total == 10
-    // Read from the left: "ok", then the rest of the second run, then the first run.
-    assert l.bits.len() == 3 && l.shown(l.bits[0]) == "ok" && l.bits[2].frag == 0
+    // Read from the left: "ok", a space, the letter of the second run, a space, then the first run.
+    assert l.bits.len() == 5 && l.shown(l.bits[0]) == "ok" && l.bits[2].frag == 1 && l.bits[4].frag == 0
+    assert l.bits[3].from == 4 && l.bits[3].to == 5
 }
 
 test "highlight in mixed text follows the letters" {

@@ -1,7 +1,7 @@
 /// Bloodview: a read-only Markdown viewer for Windows and Mac.
 Package {
     name: "bloodview"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodview.main"
     deps: [
         Dep { name: "md", source: .Blood }

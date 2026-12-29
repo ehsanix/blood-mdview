@@ -321,7 +321,7 @@ priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     if std.os.target() is .MacOs {
-        r.font(FACE_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 0u8)
+        r.font(FACE_ITALIC, "HelveticaNeue-Italic", 0u8)
         r.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 0u8)
     } else {
         r.font(FACE_ITALIC, "SegoeUI-Italic", 0u8)
