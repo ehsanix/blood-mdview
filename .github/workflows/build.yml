@@ -1,0 +1,139 @@
+# Builds and tests both apps on every push. A tag such as v0.1.0 also publishes them as a release.
+name: Build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+env:
+  BLOOD_VERSION: 0.0.26
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: mkdir -p out && set -o pipefail && blood --all-errors check 2>&1 | tee out/mac-check.txt
+      - name: Test
+        run: set -o pipefail && blood test 2>&1 | tee out/mac-test.txt
+      - name: Build
+        run: |
+          set -o pipefail
+          mkdir -p build
+          blood build bloodview.main -o build/bloodview 2>&1 | tee out/mac-build.txt
+          sh mac/package.sh 2>&1 | tee -a out/mac-build.txt
+      - name: Draw sample pages
+        run: |
+          bin=build/Bloodview.app/Contents/MacOS/bloodview
+          "$bin" sample/Welcome.md --headless-render out/mac-welcome.png --frames 8
+          "$bin" "sample/guides/Tables and code.md" --headless-render out/mac-tables.png --frames 8
+          "$bin" "sample/guides/Persian and English.md" --headless-render out/mac-persian.png --frames 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-checks
+          path: out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodview-mac
+          path: build/Bloodview-mac.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      # Runs on any 64-bit PC, not only on ones like the build machine.
+      BLOOD_CPU: x86-64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName >> $env:GITHUB_PATH
+      - name: Check
+        shell: bash
+        run: mkdir -p out && set -o pipefail && blood --all-errors check 2>&1 | tee out/win-check.txt
+      - name: Test
+        shell: bash
+        run: set -o pipefail && blood test 2>&1 | tee out/win-test.txt
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build
+          blood build bloodview.main -o build/bloodview.exe 2>&1 | tee out/win-build.txt
+      - name: Draw sample pages
+        shell: bash
+        run: |
+          build/bloodview.exe "sample/guides/Tables and code.md" --headless-render out/win-tables.png --frames 8
+          build/bloodview.exe "sample/guides/Persian and English.md" --headless-render out/win-persian.png --frames 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-checks
+          path: out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodview-windows
+          path: build/bloodview.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Bloodview-*
+          path: got
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -q "version: \"$v\"" package.blood || { echo "::error::The tag is $GITHUB_REF_NAME, but package.blood has another version"; exit 1; }
+          mkdir files
+          mv got/Bloodview-mac/Bloodview-mac.zip "files/Bloodview-$v-mac.zip"
+          mv got/Bloodview-windows/bloodview.exe "files/Bloodview-$v-windows.exe"
+          (cd files && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" files/* --title "Bloodview $v" --notes-file .github/release-notes.md
+
+  # Temporary: shows the results on a branch while the build is being set up.
+  show:
+    if: always() && github.ref == 'refs/heads/ci'
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-checks"
+          path: shown
+          merge-multiple: true
+      - run: |
+          git checkout --orphan ci-results && git rm -rqf . && git add shown
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Results" && git push -qf origin ci-results
