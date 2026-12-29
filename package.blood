@@ -14,7 +14,8 @@ Package {
         windows: Link {
             c_sources: ["win/dialog.c"]
             c_flags: ["-std=c17", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
-            libs: ["shell32", "ole32", "user32", "uuid"]
+            // libvcruntime links the C runtime helper in, so the app runs without the Visual C++ package.
+            libs: ["shell32", "ole32", "user32", "uuid", "libvcruntime"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
         macos: Link {
