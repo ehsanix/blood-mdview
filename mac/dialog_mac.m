@@ -10,6 +10,14 @@ static void on_main(dispatch_block_t work) {
     if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
 }
 
+// Runs a panel or a question and gives the keyboard back to the app's window afterwards.
+static NSModalResponse run_modal(NSModalResponse (^show)(void)) {
+    NSWindow *before = NSApp.keyWindow ?: NSApp.mainWindow;
+    NSModalResponse got = show();
+    [before makeKeyAndOrderFront:nil];
+    return got;
+}
+
 // Shows the Mac picker: 0 opens a file, 1 opens a folder, 2 names a new file. Writes the chosen UTF-8 path to `out`.
 // For kind 2, `out` holds the folder to start in. Returns the length, 0 when cancelled, or -1 on failure.
 int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
@@ -41,7 +49,7 @@ int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
                 panel.allowedContentTypes = types;
                 panel.allowsOtherFileTypes = YES;
             }
-            if ([panel runModal] != NSModalResponseOK) { result = 0; return; }
+            if (run_modal(^{ return [panel runModal]; }) != NSModalResponseOK) { result = 0; return; }
             const char *path = panel.URL.fileSystemRepresentation;
             size_t n = path ? strlen(path) : 0;
             if (n == 0 || n > cap) return;
@@ -87,14 +95,14 @@ int32_t bloodview_ask(int32_t kind, const uint8_t *name, size_t len) {
                 alert.informativeText = @"Replace those changes with yours?";
                 [alert addButtonWithTitle:@"Cancel"];
                 [alert addButtonWithTitle:@"Replace"];
-                result = [alert runModal] == NSAlertSecondButtonReturn ? 1 : 0;
+                result = run_modal(^{ return [alert runModal]; }) == NSAlertSecondButtonReturn ? 1 : 0;
                 return;
             }
             alert.messageText = [NSString stringWithFormat:@"Save your changes to %@?", file];
             [alert addButtonWithTitle:@"Save"];
             [alert addButtonWithTitle:@"Cancel"];
             [alert addButtonWithTitle:@"Don't Save"];
-            NSModalResponse got = [alert runModal];
+            NSModalResponse got = run_modal(^{ return [alert runModal]; });
             result = got == NSAlertFirstButtonReturn ? 1 : got == NSAlertThirdButtonReturn ? 2 : 0;
         }
     });
