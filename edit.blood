@@ -1,0 +1,309 @@
+namespace bloodview
+
+// The text being edited in the full version. Everything here works without a window.
+
+/// A place in the source: a line, and a byte offset in it.
+@derive(Copy, Eq, Show)
+pub struct At { pub l: u64 = 0, pub c: u64 = 0 }
+
+pub fn At.before(a: At, b: At) -> bool { a.l < b.l || (a.l == b.l && a.c < b.c) }
+
+/// One drawn row of a source line, covering bytes `from..to` of it.
+pub struct EdRow { pub from: u64, pub to: u64, pub line: Line, pub fitted: bool = false }
+
+/// `rows` is empty until the line is laid out. `cr` keeps a Windows line end as it was.
+pub struct EdLine { pub text: str, pub cr: bool = false, pub rows: Vec<EdRow> = [] }
+
+/// One undoable change: at `at`, `gone` was replaced by `came`.
+priv struct Change { at: At, gone: str, came: str, caret: At, anchor: At }
+
+pub struct Buf {
+    pub lines: Vec<EdLine> = [EdLine { text: "" }]
+    pub anchor: At = At {}
+    pub caret: At = At {}
+    /// Where the caret wants to be sideways while it moves up and down.
+    pub goal: Option<f32> = .None
+    /// Goes up with every change of the text.
+    pub stamp: u64 = 0
+    /// New lines get this line end.
+    pub cr: bool = false
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// How many undo steps the saved file is away from the original, or nothing when undo cannot reach it.
+    priv saved: Option<u64> = .Some(0)
+    /// The next typed letter joins the last undo step.
+    priv typing: bool = false
+}
+
+pub fn Buf.open(text: str) -> Buf {
+    let b = Buf {}
+    b.lines.clear()
+    let crs: u64 = 0
+    for row in text.split("\n") {
+        let cr = row.ends_with("\r")
+        if cr { crs += 1 }
+        b.lines.push(EdLine { text: if cr { row[0..row.len() - 1].clone() } else { row.clone() }, cr })
+    }
+    // The last piece has no line end of its own, so a `\r` there is text.
+    let n = b.lines.len()
+    if n > 0 && b.lines[n - 1].cr { b.lines[n - 1].cr = false; b.lines[n - 1].text.push("\r"); crs -= 1 }
+    b.cr = crs * 2 > n - 1
+    b
+}
+
+/// The whole text, with the line ends the file had.
+pub fn Buf.text(b: Buf) -> str {
+    let out: str = ""
+    for i in 0..b.lines.len() {
+        out.push(b.lines[i].text)
+        if i + 1 < b.lines.len() { out.push(if b.lines[i].cr { "\r\n" } else { "\n" }) }
+    }
+    out
+}
+
+pub fn Buf.dirty(b: Buf) -> bool { b.saved != .Some(b.undo.len()) }
+pub fn Buf.mark_saved(mut b: Buf) { b.saved = .Some(b.undo.len()); b.typing = false }
+pub fn Buf.stop_typing(mut b: Buf) { b.typing = false }
+pub fn Buf.can_undo(b: Buf) -> bool { !b.undo.is_empty() }
+
+pub fn Buf.start(b: Buf) -> At { if b.caret.before(b.anchor) { b.caret } else { b.anchor } }
+pub fn Buf.end(b: Buf) -> At { if b.caret.before(b.anchor) { b.anchor } else { b.caret } }
+pub fn Buf.has_selection(b: Buf) -> bool { b.anchor != b.caret }
+pub fn Buf.last(b: Buf) -> At { let l = b.lines.len() - 1; At { l, c: b.lines[l].text.len() } }
+
+pub fn Buf.slice(b: Buf, from: At, to: At) -> str {
+    if from.l == to.l { return b.lines[from.l].text[from.c..to.c].clone() }
+    let out: str = b.lines[from.l].text[from.c..b.lines[from.l].text.len()].clone()
+    for l in from.l + 1..to.l { out.push("\n"); out.push(b.lines[l].text) }
+    out.push("\n")
+    out.push(b.lines[to.l].text[0..to.c])
+    out
+}
+
+pub fn Buf.selected(b: Buf) -> str { b.slice(b.start(), b.end()) }
+
+/// Moves the caret. Without `extend` the selection ends.
+pub fn Buf.go(mut b: Buf, to: At, extend: bool) {
+    b.caret = to
+    if !extend { b.anchor = to }
+    b.goal = .None
+    b.typing = false
+}
+
+/// Swaps `from..to` for `text` and returns where the new text ends.
+priv fn Buf.splice(mut b: Buf, from: At, to: At, text: str) -> At {
+    let head: str = b.lines[from.l].text[0..from.c].clone()
+    let tail: str = b.lines[to.l].text[to.c..b.lines[to.l].text.len()].clone()
+    let cr = b.lines[to.l].cr
+    let parts = text.split("\n")
+    let n = parts.len()
+    b.stamp += 1
+    if n == 1 && from.l == to.l {
+        let one: str = head
+        one.push(text)
+        one.push(tail)
+        b.lines[from.l] = EdLine { text: one, cr }
+        return At { l: from.l, c: from.c + text.len() }
+    }
+    let after: Vec<EdLine> = []
+    while b.lines.len() > to.l + 1 { after.push(b.lines.pop() catch { NotFound {} => break }) }
+    while b.lines.len() > from.l { let _ = b.lines.pop() catch { NotFound {} => break } }
+    let end = At {}
+    for i in 0..n {
+        let one: str = if i == 0 { head.clone() } else { "" }
+        one.push(parts[i])
+        if i + 1 == n {
+            end = At { l: from.l + i, c: one.len() }
+            one.push(tail)
+        }
+        b.lines.push(EdLine { text: one, cr: if i + 1 == n { cr } else { b.cr } })
+    }
+    while !after.is_empty() { b.lines.push(after.pop() catch { NotFound {} => break }) }
+    end
+}
+
+/// Replaces `from..to` as one undoable step and puts the caret after the new text.
+pub fn Buf.replace(mut b: Buf, from: At, to: At, text: str) {
+    let came: str = if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }
+    let gone = b.slice(from, to)
+    if gone.is_empty() && came.is_empty() { return }
+    if b.saved is .Some(at) && at > b.undo.len() { b.saved = .None }
+    b.redo.clear()
+    b.undo.push(Change { at: from, gone, came: came.clone(), caret: b.caret, anchor: b.anchor })
+    let end = b.splice(from, to, came)
+    b.go(end, false)
+}
+
+/// Types text over the selection. Letters typed in a row undo together, one word at a time.
+pub fn Buf.insert(mut b: Buf, text: str) {
+    let plain = !b.has_selection() && !text.contains("\n") && !text.contains("\r")
+    let n = b.undo.len()
+    if plain && b.typing && n > 0 {
+        let last = b.undo[n - 1].came.clone()
+        let ends_word = last.ends_with(" ") && text != " "
+        if !ends_word {
+            let at = b.caret
+            let end = b.splice(at, at, text)
+            b.undo[n - 1].came.push(text)
+            b.go(end, false)
+            b.typing = true
+            return
+        }
+    }
+    b.replace(b.start(), b.end(), text)
+    b.typing = plain
+}
+
+/// A new line starts with the same spaces as the one above.
+pub fn Buf.new_line(mut b: Buf) {
+    let at = b.start()
+    let row = b.lines[at.l].text.clone()
+    let n: u64 = 0
+    while n < at.c && (row.byte(n) == ' ' || row.byte(n) == '\t') { n += 1 }
+    let text: str = "\n"
+    text.push(row[0..n])
+    b.replace(at, b.end(), text)
+}
+
+/// The place one step before or after `at` in reading order, or the edge of its source line.
+pub fn Buf.step(b: Buf, at: At, ahead: bool, unit: ui.CaretUnit) -> At {
+    let row = b.lines[at.l].text
+    if !(unit is .Line) {
+        if ahead && at.c >= row.len() { return if at.l + 1 < b.lines.len() { At { l: at.l + 1, c: 0 } } else { at } }
+        if !ahead && at.c == 0 { return if at.l > 0 { At { l: at.l - 1, c: b.lines[at.l - 1].text.len() } } else { at } }
+    }
+    let raw = std.bytes.of_str(row)
+    At { l: at.l, c: ui.edit_step(raw.view_of(), 0, row.len(), at.c, ahead, unit) }
+}
+
+pub fn Buf.delete(mut b: Buf, ahead: bool, unit: ui.CaretUnit) {
+    if b.has_selection() { b.replace(b.start(), b.end(), ""); return }
+    let to = b.step(b.caret, ahead, unit)
+    let from = b.caret
+    if to.before(from) { b.replace(to, from, "") } else { b.replace(from, to, "") }
+}
+
+priv fn Buf.back_to(mut b: Buf, caret: At, anchor: At) {
+    b.go(caret, false)
+    b.anchor = anchor
+}
+
+priv fn end_of(at: At, text: str) -> At {
+    let parts = text.split("\n")
+    let n = parts.len()
+    if n == 1 { At { l: at.l, c: at.c + text.len() } } else { At { l: at.l + n - 1, c: parts[n - 1].len() } }
+}
+
+pub fn Buf.undo_step(mut b: Buf) {
+    let c = b.undo.pop() catch { NotFound {} => return }
+    let _ = b.splice(c.at, end_of(c.at, c.came), c.gone)
+    b.back_to(c.caret, c.anchor)
+    b.redo.push(c)
+}
+
+pub fn Buf.redo_step(mut b: Buf) {
+    let c = b.redo.pop() catch { NotFound {} => return }
+    let end = b.splice(c.at, end_of(c.at, c.gone), c.came)
+    b.go(end, false)
+    b.undo.push(c)
+}
+
+/// Tab: adds four spaces at the caret, or in front of every selected line.
+pub fn Buf.indent(mut b: Buf) {
+    let from = b.start()
+    let to = b.end()
+    if from.l == to.l { b.insert("    "); return }
+    b.each_line { row => if row.is_empty() { "" } else { "    ${row}" } }
+}
+
+/// Shift+Tab: takes one tab or up to four spaces away from every selected line.
+pub fn Buf.outdent(mut b: Buf) {
+    b.each_line { row =>
+        let n: u64 = 0
+        if row.starts_with("\t") { n = 1 } else { while n < 4 && n < row.len() && row.byte(n) == ' ' { n += 1 } }
+        row[n..row.len()].clone()
+    }
+}
+
+priv fn Buf.each_line(mut b: Buf, change: |str| -> str) {
+    let from = b.start()
+    let to = b.end()
+    // A selection that stops at the start of a line does not include that line.
+    let last = if to.l > from.l && to.c == 0 { to.l - 1 } else { to.l }
+    let out: str = ""
+    let same = true
+    for l in from.l..last + 1 {
+        if l > from.l { out.push("\n") }
+        let row = change(b.lines[l].text)
+        if row != b.lines[l].text { same = false }
+        out.push(row)
+    }
+    if same { return }
+    let one = from == to
+    let was = b.lines[from.l].text.len()
+    let col = b.caret.c
+    b.replace(At { l: from.l, c: 0 }, At { l: last, c: b.lines[last].text.len() }, out)
+    if one {
+        let cut = was - b.lines[from.l].text.len()
+        b.go(At { l: from.l, c: if col > cut { col - cut } else { 0 } }, false)
+    } else {
+        b.anchor = At { l: from.l, c: 0 }
+    }
+}
+
+/// Splits a source line into rows no wider than `max`. Every byte stays in a row, so a place in the
+/// source is easy to find on screen. Spaces that do not fit stay at the end of their row.
+pub fn ed_rows(text: str, face: u8, size: f32, max: f32, widths: Widths) -> Vec<EdRow> {
+    let rtl = first_strong(text) ?? false
+    let cuts: Vec<u64> = [0]
+    let from: u64 = 0
+    let w: f32 = 0.0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let space = is_gap(text.byte(at))
+        let end = at + 1
+        while end < n && is_gap(text.byte(end)) == space { end += 1 }
+        let word = text[at..end].clone()
+        let ww = ed_width(word, face, size, widths)
+        if space || w + ww <= max { w += ww; at = end; continue }
+        if at > from { cuts.push(at); from = at; w = 0.0 }
+        if ww <= max { w = ww; at = end; continue }
+        // A word wider than a whole row breaks between characters.
+        while at < end {
+            let next = cluster_end(text, at, end)
+            let cw = ed_width(text[at..next].clone(), face, size, widths)
+            if at > from && w + cw > max { cuts.push(at); from = at; w = 0.0 }
+            w += cw
+            at = next
+        }
+    }
+    cuts.push(n)
+    let out: Vec<EdRow> = []
+    for i in 0..cuts.len() - 1 {
+        let l = Line {}
+        if cuts[i] < cuts[i + 1] { l.frags.push(Frag { text: text[cuts[i]..cuts[i + 1]].clone(), face }) }
+        arrange(mut l, rtl)
+        out.push(EdRow { from: cuts[i], to: cuts[i + 1], line: l })
+    }
+    out
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn ed_width(text: str, face: u8, size: f32, widths: Widths) -> f32 {
+    if text.contains("\t") { widths.of(show_tabs(text), face, size) } else { widths.of(text, face, size) }
+}
+
+/// Tabs draw as four spaces.
+pub fn show_tabs(text: str) -> str { if text.contains("\t") { text.replace("\t", "    ") } else { text.clone() } }
+
+/// Persian and Arabic letters are hard to read in a typewriter font, so those lines use the normal one.
+pub fn ed_face(text: str) -> u8 { if may_be_rtl(text) { ui.FACE_REGULAR } else { ui.FACE_MONO } }
+
+/// Which row of a laid out line shows byte `c`. A place between two rows belongs to the second.
+pub fn EdLine.row_of(l: EdLine, c: u64) -> u64 {
+    let hit: u64 = 0
+    for i in 0..l.rows.len() { if l.rows[i].from <= c { hit = i } }
+    hit
+}

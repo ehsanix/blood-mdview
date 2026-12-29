@@ -36,6 +36,14 @@ pub struct Block {
     pub line: u64 = 1
 }
 
+/// Whether two blocks look the same, wherever they are in the source.
+pub fn same_block(a: Block, b: Block) -> bool {
+    if a.kind != b.kind || a.level != b.level || a.quote != b.quote || a.indent != b.indent || a.marker != b.marker || a.tight != b.tight { return false }
+    if a.segs != b.segs || a.text != b.text || a.lang != b.lang || a.sides != b.sides || a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() { if a.rows[i].cells != b.rows[i].cells { return false } }
+    true
+}
+
 pub struct Doc {
     pub blocks: Vec<Block> = []
     pub words: u64 = 0

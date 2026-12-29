@@ -3,6 +3,21 @@ namespace bloodview
 pub const SIDE_W: f32 = 268.0
 pub const PAGE_W: f32 = 740.0
 
+/// Room for the Mac's window buttons, which lie on top of the toolbar.
+const MAC_BUTTONS: f32 = 70.0
+
+/// Width of the editor pane, or nothing when it is hidden. It gets half of what the sidebar leaves.
+pub fn State.ed_width(s: State, vw: f32) -> f32 {
+    if !s.editing() { return 0.0 }
+    std.f32.floor(std.num.max((vw - (if s.side { SIDE_W } else { 0.0 })) / 2.0, 200.0))
+}
+
+pub fn State.page_room(s: State, vw: f32) -> f32 {
+    let ed = s.ed_width(vw)
+    if ed == 0.0 { return page_width(vw, s.side) }
+    std.num.clamp(vw - (if s.side { SIDE_W } else { 0.0 }) - ed - 1.0 - 56.0, 160.0, PAGE_W)
+}
+
 pub fn page_width(vw: f32, side: bool) -> f32 {
     let room = vw - (if side { SIDE_W } else { 0.0 }) - 96.0
     std.num.clamp(room, 240.0, PAGE_W)
@@ -271,7 +286,7 @@ priv fn draw_hits(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-priv fn keys(mut v: ui.View<Msg>) {
+priv fn keys(mut v: ui.View<Msg>, s: State) {
     let ctrl = ui.Mods { cmd: true }
     v.key(.Char { ch: 'o' }, ctrl, .PickFile)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .PickFolder)
@@ -285,6 +300,11 @@ priv fn keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: '0' }, ctrl, .Zoom(0))
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
+    if s.full {
+        v.key(.Char { ch: 's' }, ctrl, .Save)
+        v.key(.Char { ch: 'n' }, ctrl, .NewFile)
+        v.key(.Char { ch: 'e' }, ctrl, .TogglePane)
+    }
     v.key(.Char { ch: 'c' }, ctrl, .Copy)
     v.key(.Char { ch: 'a' }, ctrl, .SelectAll)
     v.key(.Escape, ui.Mods {}, .Clear)
@@ -314,14 +334,20 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let big = text_style(mut v, BRIGHT, 26.0, ui.FACE_SEMIBOLD)
     let warn = text_style(mut v, LINK, 13.0, ui.FACE_REGULAR)
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        keys(mut v)
+        keys(mut v, s)
         v.row("bar", ui.Box { style: bar, gap: 2.0, align: .Center }) { mut v =>
+            if std.os.target() is .MacOs { v.spacer("lights", .Fixed(MAC_BUTTONS), .Fixed(1.0)) }
             bar_button(mut v, "side", if s.side { "Hide sidebar" } else { "Show sidebar" }, true, .ToggleSide)
             bar_button(mut v, "back", "Back", !s.back.is_empty(), .Back)
             bar_button(mut v, "fwd", "Forward", !s.forward.is_empty(), .Forward)
             v.spacer("g", .Fixed(10.0), .Fixed(1.0))
             v.text("path", in_order(s.path(), false), dim)
             v.space()
+            if s.full {
+                if s.editing() || s.ed.dirty() { bar_button(mut v, "save", "Save", s.ed.dirty(), .Save) }
+                if s.cur is .Some(_) { bar_button(mut v, "pane", if s.split { "Hide editor" } else { "Show editor" }, true, .TogglePane) }
+                bar_button(mut v, "new", "New file", true, .NewFile)
+            }
             bar_button(mut v, "file", "Open file", true, .PickFile)
             bar_button(mut v, "folder", "Open folder", true, .PickFolder)
         }
@@ -344,12 +370,17 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 v.rect("e2", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
             }
+            if s.editing() {
+                draw_editor(mut v, s)
+                v.rect("e4", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+            }
             v.col("main", ui.Box { h: .Fill }) { mut v =>
                 if s.cur is .None {
                     v.col("empty", ui.Box { h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
-                        v.text("t", "Bloodview", big)
+                        v.text("t", s.app_name(), big)
                         v.text("d", "Open a Markdown file or a folder of notes.", dim)
                         v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                            if s.full { ui.kit.button(mut v, "nf", "New file", ui.kit.ButtonStyle {}, .Dark, .NewFile) }
                             ui.kit.button(mut v, "of", "Open file", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .PickFile)
                             ui.kit.button(mut v, "od", "Open folder", ui.kit.ButtonStyle {}, .Dark, .PickFolder)
                         }
@@ -379,6 +410,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.row("status", ui.Box { style: bar, gap: 16.0, min_h: 30.0, align: .Center }) { mut v =>
             let mins = (s.doc.words + 199) / 200
             if s.cur is .Some(_) { v.text("w", "${s.doc.words} words, ${mins} min read", dim) }
+            if s.ed.dirty() { v.text("u", "Not saved", warn) }
             if !s.notice.is_empty() { v.text("n", in_order(s.notice, false), warn) }
             v.space()
             if s.has_selection() { bar_button(mut v, "copy", if s.copied { "Copied" } else { "Copy selected text" }, true, .Copy) }

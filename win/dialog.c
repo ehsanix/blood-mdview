@@ -6,18 +6,26 @@
 #include <stdint.h>
 #include <string.h>
 
-// Shows the Windows picker. Writes the chosen UTF-8 path to `out`.
+// Shows the Windows picker: 0 opens a file, 1 opens a folder, 2 names a new file. Writes the chosen UTF-8 path to `out`.
 // Returns its length, 0 when cancelled, or -1 on failure.
-int32_t bloodview_pick(int32_t folder, uint8_t *out, size_t cap) {
+int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
     HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int32_t result = -1;
-    IFileOpenDialog *dlg = NULL;
-    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dlg);
+    IFileDialog *dlg = NULL;
+    HRESULT hr = CoCreateInstance(kind == 2 ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void **)&dlg);
     if (SUCCEEDED(hr)) {
         DWORD opts = 0;
         dlg->lpVtbl->GetOptions(dlg, &opts);
         opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-        if (folder) {
+        if (kind == 2) {
+            // The app opens a file that already exists and never replaces it, so there is nothing to confirm.
+            opts &= ~(DWORD)FOS_OVERWRITEPROMPT;
+            COMDLG_FILTERSPEC type = { L"Markdown", L"*.md" };
+            dlg->lpVtbl->SetFileTypes(dlg, 1, &type);
+            dlg->lpVtbl->SetDefaultExtension(dlg, L"md");
+            dlg->lpVtbl->SetFileName(dlg, L"Untitled.md");
+            dlg->lpVtbl->SetTitle(dlg, L"New file");
+        } else if (kind == 1) {
             opts |= FOS_PICKFOLDERS;
         } else {
             COMDLG_FILTERSPEC types[2] = {
@@ -67,4 +75,21 @@ int32_t bloodview_open_url(const uint8_t *url, size_t len) {
     if (!has_prefix(text, "https://") && !has_prefix(text, "http://") && !has_prefix(text, "mailto:")) return -1;
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, 2048) == 0) return -1;
     return (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) > 32 ? 0 : -1;
+}
+
+// Asks about unsaved changes. Kind 0: 1 saves, 2 does not save, 0 stays.
+// Kind 1, when another program changed the file: 1 overwrites it, 0 stays.
+int32_t bloodview_ask(int32_t kind, const uint8_t *name, size_t len) {
+    wchar_t wide[512];
+    wchar_t text[1024];
+    int n = len > 0 && len < 1500 ? MultiByteToWideChar(CP_UTF8, 0, (const char *)name, (int)len, wide, 511) : 0;
+    wide[n > 0 ? n : 0] = 0;
+    const wchar_t *file = n > 0 ? wide : L"this file";
+    if (kind == 1) {
+        wsprintfW(text, L"Another program changed %s after you opened it.\n\nReplace those changes with yours?", file);
+        return MessageBoxW(GetActiveWindow(), text, L"Bloodview Full", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES ? 1 : 0;
+    }
+    wsprintfW(text, L"Save your changes to %s?", file);
+    int got = MessageBoxW(GetActiveWindow(), text, L"Bloodview Full", MB_YESNOCANCEL | MB_ICONWARNING);
+    return got == IDYES ? 1 : got == IDNO ? 2 : 0;
 }

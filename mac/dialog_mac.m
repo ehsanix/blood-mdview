@@ -10,18 +10,27 @@ static void on_main(dispatch_block_t work) {
     if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
 }
 
-// Shows the Mac picker. Writes the chosen UTF-8 path to `out`.
+// Shows the Mac picker: 0 opens a file, 1 opens a folder, 2 names a new file. Writes the chosen UTF-8 path to `out`.
 // Returns its length, 0 when cancelled, or -1 on failure.
-int32_t bloodview_pick(int32_t folder, uint8_t *out, size_t cap) {
+int32_t bloodview_pick(int32_t kind, uint8_t *out, size_t cap) {
     if (NSApp == nil) return -1;
     __block int32_t result = -1;
     on_main(^{
         @autoreleasepool {
-            NSOpenPanel *panel = [NSOpenPanel openPanel];
-            panel.canChooseFiles = folder == 0;
-            panel.canChooseDirectories = folder != 0;
-            panel.allowsMultipleSelection = NO;
-            if (!folder) {
+            NSSavePanel *panel;
+            if (kind == 2) {
+                panel = [NSSavePanel savePanel];
+                panel.nameFieldStringValue = @"Untitled.md";
+                UTType *md = [UTType typeWithFilenameExtension:@"md"];
+                if (md) panel.allowedContentTypes = @[ md ];
+            } else {
+                NSOpenPanel *open = [NSOpenPanel openPanel];
+                open.canChooseFiles = kind == 0;
+                open.canChooseDirectories = kind == 1;
+                open.allowsMultipleSelection = NO;
+                panel = open;
+            }
+            if (kind == 0) {
                 NSMutableArray<UTType *> *types = [NSMutableArray array];
                 for (NSString *ext in @[ @"md", @"markdown", @"mdown", @"mkd" ]) {
                     UTType *t = [UTType typeWithFilenameExtension:ext];
@@ -56,6 +65,35 @@ int32_t bloodview_open_url(const uint8_t *url, size_t len) {
             NSString *scheme = u.scheme.lowercaseString;
             if (![@[ @"https", @"http", @"mailto" ] containsObject:scheme ?: @""]) return;
             result = [[NSWorkspace sharedWorkspace] openURL:u] ? 0 : -1;
+        }
+    });
+    return result;
+}
+
+// Asks about unsaved changes. Kind 0: 1 saves, 2 does not save, 0 stays.
+// Kind 1, when another program changed the file: 1 overwrites it, 0 stays.
+int32_t bloodview_ask(int32_t kind, const uint8_t *name, size_t len) {
+    if (NSApp == nil) return 0;
+    __block int32_t result = 0;
+    on_main(^{
+        @autoreleasepool {
+            NSString *file = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding] ?: @"this file";
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleWarning;
+            if (kind == 1) {
+                alert.messageText = [NSString stringWithFormat:@"Another program changed %@ after you opened it.", file];
+                alert.informativeText = @"Replace those changes with yours?";
+                [alert addButtonWithTitle:@"Cancel"];
+                [alert addButtonWithTitle:@"Replace"];
+                result = [alert runModal] == NSAlertSecondButtonReturn ? 1 : 0;
+                return;
+            }
+            alert.messageText = [NSString stringWithFormat:@"Save your changes to %@?", file];
+            [alert addButtonWithTitle:@"Save"];
+            [alert addButtonWithTitle:@"Cancel"];
+            [alert addButtonWithTitle:@"Don't Save"];
+            NSModalResponse got = [alert runModal];
+            result = got == NSAlertFirstButtonReturn ? 1 : got == NSAlertThirdButtonReturn ? 2 : 0;
         }
     });
     return result;

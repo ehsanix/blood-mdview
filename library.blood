@@ -3,7 +3,13 @@ namespace bloodview
 pub const MAX_FILES: u64 = 3000
 pub const MAX_BYTES: u64 = 8388608
 
-pub struct Note { pub path: str, pub text: str, pub low: str }
+pub struct Note {
+    pub path: str
+    pub text: str
+    pub low: str
+    /// The file starts with the invisible mark that some Windows programs add.
+    pub bom: bool = false
+}
 
 /// A folder of Markdown files, read once when it is opened.
 pub struct Library {
@@ -60,9 +66,10 @@ priv fn read_note(root: str, path: str) -> Option<Note> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .None }
     if st.len > MAX_BYTES { return .None }
     let text = std.sys.Fs.read_text(full) catch { _ => return .None }
-    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    let bom = text.starts_with("\u{feff}")
+    if bom { text = text[3..text.len()].clone() }
     let low = std.text.lower(text)
-    .Some(Note { path: path.clone(), text, low })
+    .Some(Note { path: path.clone(), text, low, bom })
 }
 
 /// Folders and files sort together by path, ignoring case.

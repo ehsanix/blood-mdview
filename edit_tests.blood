@@ -1,0 +1,102 @@
+namespace bloodview
+
+priv fn at(l: u64, c: u64) -> At { At { l, c } }
+
+test "a file keeps its line ends, also when they are mixed" {
+    for src in ["", "a", "a\n", "a\r\nb\r\n", "a\nb\r\nc", "\n\n", "\r\n", "x\r"] { assert Buf.open(src).text() == src }
+    let b = Buf.open("a\r\nb\r\n")
+    b.go(at(0, 1), false)
+    b.insert("\n")
+    b.insert("c")
+    assert b.text() == "a\r\nc\r\nb\r\n"
+}
+
+test "typing, deleting and undo" {
+    let b = Buf.open("hello")
+    assert !b.dirty()
+    b.go(b.last(), false)
+    for c in [" ", "y", "o", "u"] { b.insert(c) }
+    assert b.text() == "hello you" && b.dirty()
+    b.delete(false, .Grapheme)
+    assert b.text() == "hello yo"
+    b.delete(false, .Word)
+    assert b.text() == "hello "
+    while b.can_undo() { b.undo_step() }
+    assert b.text() == "hello" && !b.dirty() && b.caret == at(0, 5)
+    b.redo_step()
+    assert b.dirty()
+    b.mark_saved()
+    b.undo_step()
+    assert b.dirty()
+    b.insert("!")
+    b.undo_step()
+    // The saved text can no longer be reached by undo.
+    assert b.dirty()
+}
+
+test "letters typed after a save are a new undo step" {
+    let b = Buf {}
+    b.insert("a")
+    b.mark_saved()
+    b.insert("b")
+    assert b.dirty() && b.text() == "ab"
+    b.undo_step()
+    assert !b.dirty() && b.text() == "a"
+}
+
+test "changes over several lines come back exactly" {
+    let b = Buf.open("one\ntwo\nthree\nfour")
+    b.go(at(0, 2), false)
+    b.go(at(2, 3), true)
+    assert b.selected() == "e\ntwo\nthr"
+    b.insert("X\r\nY\rZ")
+    assert b.text() == "onX\nY\nZee\nfour" && b.caret == at(2, 1)
+    b.undo_step()
+    assert b.text() == "one\ntwo\nthree\nfour" && b.caret == at(2, 3) && b.anchor == at(0, 2)
+    b.redo_step()
+    assert b.text() == "onX\nY\nZee\nfour"
+    b.go(at(1, 0), false)
+    b.delete(false, .Grapheme)
+    assert b.text() == "onXY\nZee\nfour"
+    b.delete(true, .Grapheme)
+    assert b.text() == "onX\nZee\nfour"
+}
+
+test "a new line keeps the indent, and Tab moves whole lines" {
+    let b = Buf.open("  - a")
+    b.go(at(0, 5), false)
+    b.new_line()
+    assert b.text() == "  - a\n  " && b.caret == at(1, 2)
+    let c = Buf.open("a\n\n\tb\nc")
+    c.go(at(3, 0), true)
+    c.indent()
+    assert c.text() == "    a\n\n    \tb\nc"
+    c.outdent()
+    c.outdent()
+    assert c.text() == "a\n\nb\nc"
+    let d = Buf.open("      x")
+    d.go(at(0, 7), false)
+    d.outdent()
+    assert d.text() == "  x" && d.caret == at(0, 3)
+}
+
+test "the caret steps over whole characters and between lines" {
+    let b = Buf.open("می\u{200c}شود e\u{301}\nx")
+    let p = at(0, 0)
+    let n: u64 = 0
+    while p.l == 0 { p = b.step(p, true, .Grapheme); n += 1; assert n < 40 }
+    assert p == at(1, 0)
+    assert b.step(p, false, .Grapheme) == at(0, b.lines[0].text.len())
+    assert b.step(at(0, 0), false, .Word) == at(0, 0) && b.step(b.last(), true, .Word) == b.last()
+}
+
+test "rows cover every byte of a line" {
+    for text in ["", "one two  three four five six", "\tindented  ", std.text.repeat("w", 90), "سلام دنیا این یک خط بلند است و باید بشکند", "a کلمه b"] {
+        let rows = ed_rows(text, ui.FACE_MONO, 14.0, 100.0, Widths.new())
+        let next: u64 = 0
+        for r in rows { assert r.from == next && (r.to > r.from || text.is_empty()); next = r.to }
+        assert next == text.len()
+    }
+    assert ed_rows("سلام دنیا", ui.FACE_REGULAR, 14.0, 400.0, Widths.new())[0].line.rtl
+    assert ed_rows("one two three", ui.FACE_MONO, 14.0, 50.0, Widths.new()).len() == 3
+}

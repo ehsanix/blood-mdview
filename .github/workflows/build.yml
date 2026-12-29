@@ -1,4 +1,4 @@
-# Builds and tests both apps on every push. A tag such as v0.1.0 also publishes them as a release.
+# Builds and tests both versions for both systems on every push. A tag such as v0.1.0 also publishes them as a release.
 name: Build
 on:
   push:
@@ -31,13 +31,18 @@ jobs:
           set -o pipefail
           mkdir -p build
           blood build bloodview.main -o build/bloodview 2>&1 | tee out/mac-build.txt
+          blood build bloodview.full.main -o build/bloodview-full 2>&1 | tee -a out/mac-build.txt
           sh mac/package.sh 2>&1 | tee -a out/mac-build.txt
+          sh mac/package.sh full 2>&1 | tee -a out/mac-build.txt
       - name: Draw sample pages
         run: |
           bin=build/Bloodview.app/Contents/MacOS/bloodview
           "$bin" sample/Welcome.md --headless-render out/mac-welcome.png --frames 8
           "$bin" "sample/guides/Tables and code.md" --headless-render out/mac-tables.png --frames 8
           "$bin" "sample/guides/Persian and English.md" --headless-render out/mac-persian.png --frames 8
+          full="build/Bloodview Full.app/Contents/MacOS/bloodview-full"
+          "$full" sample/Welcome.md --headless-render out/mac-full-welcome.png --frames 8
+          "$full" "sample/guides/Persian and English.md" --headless-render out/mac-full-persian.png --frames 8
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,7 +51,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Bloodview-mac
-          path: build/Bloodview-mac.zip
+          path: |
+            build/Bloodview-mac.zip
+            build/Bloodview-Full-mac.zip
           if-no-files-found: error
 
   windows:
@@ -78,11 +85,17 @@ jobs:
           set -o pipefail
           mkdir -p build
           blood build bloodview.main -o build/bloodview.exe 2>&1 | tee out/win-build.txt
+          # The name that Windows shows in the file's properties comes from the package file.
+          sed -i 's/product: "Bloodview", description: "Markdown viewer"/product: "Bloodview Full", description: "Markdown viewer and editor"/' package.blood
+          grep -q "Bloodview Full" package.blood
+          blood build bloodview.full.main -o build/bloodview-full.exe 2>&1 | tee -a out/win-build.txt
+          git checkout package.blood
       - name: Draw sample pages
         shell: bash
         run: |
           build/bloodview.exe "sample/guides/Tables and code.md" --headless-render out/win-tables.png --frames 8
           build/bloodview.exe "sample/guides/Persian and English.md" --headless-render out/win-persian.png --frames 8
+          build/bloodview-full.exe "sample/guides/Persian and English.md" --headless-render out/win-full-persian.png --frames 8
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -91,7 +104,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Bloodview-windows
-          path: build/bloodview.exe
+          path: |
+            build/bloodview.exe
+            build/bloodview-full.exe
           if-no-files-found: error
 
 
@@ -109,7 +124,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Bloodview-windows
-      - run: sh .github/publish.sh bloodview.exe windows.exe
+      - run: sh .github/publish.sh bloodview.exe Bloodview windows.exe && sh .github/publish.sh bloodview-full.exe Bloodview-Full windows.exe
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -126,6 +141,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Bloodview-mac
-      - run: sh .github/publish.sh Bloodview-mac.zip mac.zip
+      - run: sh .github/publish.sh Bloodview-mac.zip Bloodview mac.zip && sh .github/publish.sh Bloodview-Full-mac.zip Bloodview-Full mac.zip
         env:
           GH_TOKEN: ${{ github.token }}

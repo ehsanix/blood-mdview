@@ -2,25 +2,83 @@ namespace bloodview
 
 extern service Desk {
     fn pick(folder: i32, mut out: [u8]) -> i32 = "bloodview_pick"
+    fn ask(kind: i32, name: [u8]) -> i32 = "bloodview_ask"
     fn open_url(url: [u8]) -> i32 = "bloodview_open_url"
 }
 
-priv fn pick(folder: bool) -> Option<str> needs { Desk } {
+/// Asks the user something. Tests answer instead.
+pub service Question {
+    /// 0 is about unsaved changes: 1 saves, 2 does not save, 0 stays.
+    /// 1 is about a file that another program changed: 1 replaces it, 0 stays.
+    fn ask(kind: i32, name: str) -> i32
+}
+
+pub layer Dialogs: Question needs { Desk } {
+    fn ask(kind: i32, name: str) -> i32 { Desk.ask(kind, name) }
+}
+
+/// Shows the system's file window: 0 opens a file, 1 opens a folder, 2 names a new file.
+priv fn pick(kind: i32) -> Option<str> needs { Desk } {
     let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
-    let n = Desk.pick(if folder { 1 } else { 0 }, mut buf.items.slice_mut(0, 8192))
+    let n = Desk.pick(kind, mut buf.items.slice_mut(0, 8192))
     if n <= 0 { return .None }
     .Some(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
 }
 
-priv fn ask(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Desk, std.sys.Fs } {
+priv fn ask(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Desk, Question, std.sys.Fs } {
     match std.mem.replace(mut s.ask, Ask.None) {
         .None => {}
-        .PickFile => if pick(false) is .Some(p) { s.open_path(p) }
-        .PickFolder => if pick(true) is .Some(p) { s.open_path(p) }
+        .PickFile => if pick(0) is .Some(p) && may_leave(mut s) { s.open_path(p) }
+        .PickFolder => if pick(1) is .Some(p) && may_leave(mut s) { s.open_path(p) }
+        .NewFile => if pick(2) is .Some(p) && may_leave(mut s) { new_file(mut s, slashes(p)) }
         .Url(u) => if Desk.open_url(u) != 0 { s.notice = "Could not open ${u}" }
         .FocusFilter => cmds.focus(filter_id())
         .FocusQuery => cmds.focus(query_id())
+        .FocusEditor => {}
     }
+    // Opening a note asks for the editor itself, also after one of the steps above.
+    if s.ask is .FocusEditor { s.ask = .None; cmds.focus(ed_id()) }
+}
+
+/// Writes the note back. The old file stays whole until the new one is complete.
+pub fn save(mut s: State) -> bool needs { Question, std.sys.Fs } {
+    let .Some(ix) = s.cur else { return false }
+    if !s.ed.dirty() { return true }
+    let path = s.path()
+    let full = "${s.lib.root}/${path}"
+    // Another program may have changed the file since it was opened.
+    if read_note(s.lib.root, path) is .Some(now) {
+        if now.text != s.lib.notes[ix].text && Question.ask(1, path) != 1 { return false }
+    }
+    let text = s.ed.text()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.lib.notes[ix].bom { out.push_str("\u{feff}") }
+    out.push_str(text)
+    std.sys.Fs.write_atomic(full, out.view_of()) catch { std.sys.IoError { .. } => { s.notice = "Could not save ${path}. Check that the file is not read-only."; return false } }
+    s.note_saved(text)
+    s.notice = ""
+    true
+}
+
+/// Asks what to do with unsaved changes. False means: stay here.
+priv fn may_leave(mut s: State) -> bool needs { Question, std.sys.Fs } {
+    if !s.ed.dirty() { return true }
+    match Question.ask(0, s.path()) { 1 => save(mut s), 2 => true, _ => false }
+}
+
+/// Creates an empty note and opens it. A file that already exists is only opened.
+pub fn new_file(mut s: State, path: str) needs { std.sys.Fs } {
+    let p: str = if is_md(path) { path.clone() } else { "${path}.md" }
+    let there = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => true }
+    if !there {
+        std.sys.Fs.write_atomic(p, std.bytes.Bytes.new().view_of()) catch { std.sys.IoError { .. } => { s.notice = "Could not create ${p}"; return } }
+    }
+    let root = s.lib.root.clone()
+    if !root.is_empty() && p.starts_with("${root}/") {
+        s.reload()
+        if s.lib.index_of(p[root.len() + 1..p.len()].clone()) is .Some(ix) { s.visit(ix); return }
+    }
+    s.open_path(p)
 }
 
 /// Measures every character the note uses that has no width yet.
@@ -36,21 +94,23 @@ priv fn measure(mut w: Widths, d: Doc, zoom: f32, sh: ui.Window) needs { ui.Wind
 
 /// Exact width of a run. Spaces at its ends count because it is measured between two bars.
 priv fn run_width(sh: ui.Window, text: str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
-    std.num.max(sh.measure_text("|${text}|", size, face, "") - sh.measure_text("||", size, face, ""), 0.0)
+    std.num.max(sh.measure_text("|${show_tabs(text)}|", size, face, "") - sh.measure_text("||", size, face, ""), 0.0)
 }
 
 /// Replaces the summed widths, which ignore kerning, with exact ones.
 priv fn fit_lines(mut lines: Vec<Line>, size: f32, sh: ui.Window) needs { ui.WindowHost } {
-    for i in 0..lines.len() {
-        let x: f32 = 0.0
-        for k in 0..lines[i].bits.len() {
-            let t = lines[i].bits[k]
-            let f = lines[i].frags[t.frag]
-            let w = run_width(sh, lines[i].shown(t), frag_size(size, f.code), f.face)
-            lines[i].bits[k].x = x
-            lines[i].bits[k].w = w
-            x += w
-        }
+    for i in 0..lines.len() { fit_line(mut lines[i], size, sh) }
+}
+
+pub fn fit_line(mut line: Line, size: f32, sh: ui.Window) needs { ui.WindowHost } {
+    let x: f32 = 0.0
+    for k in 0..line.bits.len() {
+        let t = line.bits[k]
+        let f = line.frags[t.frag]
+        let w = run_width(sh, line.shown(t), frag_size(size, f.code), f.face)
+        line.bits[k].x = x
+        line.bits[k].w = w
+        x += w
     }
 }
 
@@ -65,7 +125,7 @@ priv fn fit(mut laid: Vec<Laid>, d: Doc, zoom: f32, sh: ui.Window) needs { ui.Wi
     }
 }
 
-priv fn measure_text(mut w: Widths, text: str, face: u8, size: f32, sh: ui.Window) needs { ui.WindowHost } {
+pub fn measure_text(mut w: Widths, text: str, face: u8, size: f32, sh: ui.Window) needs { ui.WindowHost } {
     // Segoe UI has different shapes for small, text and display sizes, so measure at one of each.
     let at: f32 = match size_step(size) { 0 => 11.0, 1 => 16.0, _ => 30.0 }
     for c in text.chars() {
@@ -90,7 +150,7 @@ priv fn measure_text(mut w: Widths, text: str, face: u8, size: f32, sh: ui.Windo
 
 priv fn relayout(mut s: State, mut w: Widths, sh: ui.Window, vw: f32) needs { ui.WindowHost } {
     if s.cur is .None { return }
-    let want = page_width(vw, s.side)
+    let want = s.page_room(vw)
     if want == s.laid_width { return }
     let zoom = s.zoom_factor()
     measure(mut w, s.doc, zoom, sh)
@@ -102,10 +162,60 @@ priv fn relayout(mut s: State, mut w: Widths, sh: ui.Window, vw: f32) needs { ui
     s.rev += 1
 }
 
+/// Shows the edited text on the page. Blocks that did not change keep their layout.
+priv fn refresh(mut s: State, mut w: Widths, sh: ui.Window) needs { ui.WindowHost } {
+    let d = parse(s.ed.text())
+    let old = s.doc.blocks.len()
+    let n = d.blocks.len()
+    if s.laid_width == 0.0 || s.laid.len() != old { s.doc = d; s.laid_width = 0.0; return }
+    let head: u64 = 0
+    while head < old && head < n && same_block(s.doc.blocks[head], d.blocks[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < old - head && tail < n - head && same_block(s.doc.blocks[old - 1 - tail], d.blocks[n - 1 - tail]) { tail += 1 }
+    let mid = Doc {}
+    for i in head..n - tail { mid.blocks.push(d.blocks[i].clone()) }
+    let zoom = s.zoom_factor()
+    measure(mut w, mid, zoom, sh)
+    let laid = lay_out(mid, s.laid_width, zoom, w)
+    fit(mut laid, mid, zoom, sh)
+    let after: Vec<Laid> = []
+    for _i in 0..tail { after.push(s.laid.pop() catch { NotFound {} => break }) }
+    while s.laid.len() > head { let _ = s.laid.pop() catch { NotFound {} => break } }
+    for l in move laid { s.laid.push(move l) }
+    while !after.is_empty() { s.laid.push(after.pop() catch { NotFound {} => break }) }
+    s.doc = d
+    s.select(.None)
+    s.rev += 1
+}
+
+/// How far the page has to move to show what the editor shows at its top.
+priv fn sync_dy(s: State, scene: ui.Scene<Msg>, view: ui.Rect) -> Option<f32> {
+    if s.doc.blocks.is_empty() || s.pane.starts.len() < 2 { return .None }
+    if s.pane.top <= 0.0 { return .Some(-1.0e7) }
+    if s.pane.top >= s.pane.most() { return .Some(1.0e7) }
+    let row = std.num.max(s.pane.top - ED_PAD_Y, 0.0) / s.pane.row_h()
+    let (l, _) = s.pane.row_at(std.num.min(row.to_u64(), s.pane.rows() - 1))
+    let rows = (s.pane.starts[l + 1] - s.pane.starts[l]).to_f32()
+    let line = l.to_f32() + 1.0 + (row - s.pane.starts[l].to_f32()) / rows
+    let b = block_at(s.doc, l + 1) ?? 0
+    let from = s.doc.blocks[b].line.to_f32()
+    let to = if b + 1 < s.doc.blocks.len() { s.doc.blocks[b + 1].line.to_f32() } else { s.ed.lines.len().to_f32() + 1.0 }
+    let .Some(r) = scene.rect_of(block_id(s.gen, b)) else { return .None }
+    let part = if to > from { std.num.clamp((line - from) / (to - from), 0.0, 1.0) } else { 0.0 }
+    .Some(r.y + r.h * part - view.y - 4.0)
+}
+
 /// Moves the page after a jump or a scroll key, once the page has a position.
 priv fn settle(mut s: State, mut scene: ui.Scene<Msg>) {
     let id = scroll_id(s.gen)
     let dy: f32 = s.scroll.to_f32()
+    let follow = s.sync
+    s.sync = false
+    if follow && s.jump is .None && s.scroll == 0 {
+        let .Some(view) = scene.rect_of(id) else { return }
+        let .Some(d) = sync_dy(s, scene, view) else { return }
+        dy = d
+    }
     if s.jump is .Some(b) {
         let .Some(view) = scene.rect_of(id) else { return }
         let .Some(row) = scene.rect_of(block_id(s.gen, b)) else { return }
@@ -151,24 +261,30 @@ priv fn nearest(sh: ui.Window, text: str, size: f32, face: u8, rtl: bool, x: f32
 /// Place in row `part` nearest to `x` points from the text's left edge.
 priv fn spot(s: State, sh: ui.Window, b: u64, part: u64, x: f32) -> Pos needs { ui.WindowHost } {
     let size = size_for(s.doc.blocks[b].kind, s.doc.blocks[b].level) * s.zoom_factor()
-    let line = line_at(s.laid[b], part)
-    let text = part_text(s.laid[b], part)
+    let (at, px) = line_hit(sh, line_at(s.laid[b], part), part_text(s.laid[b], part), size, x)
+    Pos { b, part, at, x: px }
+}
+
+/// Byte offset in a line nearest to `x` points from its left edge, and the exact distance to it.
+pub fn line_hit(sh: ui.Window, line: Line, text: str, size: f32, x: f32) -> (u64, f32) needs { ui.WindowHost } {
     // Beside the text means its beginning or its end, whatever is drawn nearest.
-    if x <= 0.0 { return Pos { b, part, at: if line.rtl { text.len() } else { 0 }, x: 0.0 } }
+    if x <= 0.0 { return (if line.rtl { text.len() } else { 0 }, 0.0) }
     for t in line.bits {
         if x >= t.x + t.w { continue }
         let f = line.frags[t.frag]
         let (k, w) = nearest(sh, text[t.from..t.to], frag_size(size, f.code), f.face, t.rtl, if t.rtl { t.x + t.w - x } else { x - t.x })
-        return Pos { b, part, at: t.from + k, x: if t.rtl { t.x + t.w - w } else { t.x + w } }
+        return (t.from + k, if t.rtl { t.x + t.w - w } else { t.x + w })
     }
-    Pos { b, part, at: if line.rtl { 0 } else { text.len() }, x: 0.0 }
+    (if line.rtl { 0 } else { text.len() }, 0.0)
 }
 
 /// Exact distance from the text's left edge to byte `at`.
 priv fn offset_x(s: State, sh: ui.Window, b: u64, part: u64, at: u64) -> f32 needs { ui.WindowHost } {
     let size = size_for(s.doc.blocks[b].kind, s.doc.blocks[b].level) * s.zoom_factor()
-    let line = line_at(s.laid[b], part)
-    let text = part_text(s.laid[b], part)
+    line_x(sh, line_at(s.laid[b], part), part_text(s.laid[b], part), at, size)
+}
+
+pub fn line_x(sh: ui.Window, line: Line, text: str, at: u64, size: f32) -> f32 needs { ui.WindowHost } {
     for t in line.bits {
         if at < t.from || at >= t.to { continue }
         let f = line.frags[t.frag]
@@ -273,6 +389,8 @@ priv fn drag(mut s: State, mut scene: ui.Scene<Msg>, sh: ui.Window) -> bool need
     true
 }
 
+priv fn ed_height(scene: ui.Scene<Msg>, vh: f32) -> f32 { if scene.rect_of(ed_id()) is .Some(r) { r.h } else { std.num.max(vh - 70.0, 40.0) } }
+
 /// Handles messages that need the page's positions or the clipboard. Returns whether to scroll on.
 priv fn pointer(mut s: State, msg: Msg, mut scene: ui.Scene<Msg>, sh: ui.Window) -> bool needs { ui.WindowHost } {
     match msg {
@@ -306,16 +424,20 @@ pub fn path_arg(args: Vec<str>) -> Option<str> {
     .None
 }
 
+/// The read-only version.
 pub fn main() -> u8 {
-    provide { ui.WindowHost, Desk, std.sys.SystemFs, std.sys.SystemEnv } {
-        let s = State {}
-        if path_arg(std.os.args()) is .Some(p) { s.open_path(p) }
-        run(move s)
-    }
+    provide { ui.WindowHost, Desk, Dialogs, std.sys.SystemFs, std.sys.SystemEnv } { start(false) }
+}
+
+/// Runs either version. `full/full.blood` starts the one with an editor.
+pub fn start(full: bool) -> u8 needs { ui.WindowHost, Desk, Question, std.sys.Fs, std.sys.Env } {
+    let s = State { full }
+    if path_arg(std.os.args()) is .Some(p) { s.open_path(p) }
+    run(move s)
 }
 
 /// `ui.app.run` with two additions: the page is laid out before it is drawn, and messages can move the page.
-priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, std.sys.Fs } {
+priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, Question, std.sys.Fs } {
     let s = move start
     let widths = Widths.new()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -333,10 +455,18 @@ priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, std.sys.Fs } {
     while !r.should_exit() {
         clean = false
         r.sh.clear()
-        let title: str = if s.cur is .Some(ix) { "${title_of(s.lib.notes[ix].path)} - Bloodview" } else { "Bloodview" }
+        let title: str = if s.cur is .Some(ix) { "${if s.ed.dirty() { "\u{2022} " } else { "" }}${title_of(s.lib.notes[ix].path)} - ${s.app_name()}" } else { s.app_name() }
         r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.Size { w: 1120.0, h: 780.0 }, min: .Some(ui.Size { w: 640.0, h: 420.0 }) }
+            kind: .Standard {
+                initial_size: if s.full { ui.Size { w: 1360.0, h: 820.0 } } else { ui.Size { w: 1120.0, h: 780.0 } }
+                min: .Some(ui.Size { w: if s.full { 900.0 } else { 640.0 }, h: 420.0 })
+            }
         })
+        if s.full {
+            // Closing waits for an answer about unsaved changes.
+            r.sh.on_close(.Close)
+            r.sh.on_quit(.Close)
+        }
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
@@ -358,36 +488,64 @@ priv fn run(move start: State) -> u8 needs { ui.WindowHost, Desk, std.sys.Fs } {
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
-                        relayout(mut s, mut widths, lw.sh, lw.session.scene.draft.vp().w)
+                        let vp = lw.session.scene.draft.vp()
+                        relayout(mut s, mut widths, lw.sh, vp.w)
+                        if s.editing() { ed_prepare(mut s, mut widths, lw.sh, s.ed_width(vp.w), ed_height(lw.session.scene, vp.h)) }
                         draw(s, mut lw.session.scene.draft)
+                        if s.editing() && s.pane.focus && lw.session.scene.rect_of(ed_id()) is .Some(er) {
+                            // Input methods open their window beside the caret.
+                            let at = ui.Rect { x: er.x + s.pane.caret_x, y: er.y + ED_PAD_Y + s.pane.caret_row.to_f32() * s.pane.row_h() - s.pane.top, w: 1.0, h: s.pane.row_h() }
+                            let _ = lw.sh.set_ime_cursor(ui.ImeCursor.at(at, 0u32, 0u32))
+                        }
                         let _ = lw.sh.set_cursor(if s.over { .Text } else { .Default })
                     }
                     pump = r.after_draw()
                 }
                 .On { slot, msg } => {
                     let settling = msg is .Settle
+                    let stamp = s.ed.stamp
                     let pointing = msg is .Press { .. } || msg is .Drag { .. } || msg is .DragTick || msg is .Copy
+                    let typing = msg is .Ed(_) || msg is .Preview
+                    if msg is .Preview { s.previewing = false }
                     let again = false
-                    if settling || pointing {
+                    if settling || pointing || typing {
                         if slot is .Some(ix) {
                             let leased = r.take_slot(ix)
                             if move leased is .Some(lw) {
                                 defer r.restore_slot(ix, move lw)
                                 if settling { settle(mut s, mut lw.session.scene) }
+                                else if typing {
+                                    let top = s.pane.top
+                                    if msg is .Preview { refresh(mut s, mut widths, lw.sh) }
+                                    if msg is .Ed(e) && s.editing() {
+                                        again = ed_on(mut s, e.clone(), lw.sh)
+                                        if e == EdMsg.Focus(false) { let _ = lw.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+                                        ed_prepare(mut s, mut widths, lw.sh, s.pane.w, s.pane.h)
+                                        if s.pane.top != top { s.sync = true }
+                                    }
+                                }
                                 else { again = pointer(mut s, msg, mut lw.session.scene, lw.sh) }
                             }
                         }
                     }
                     let sink = r.begin_on_any(slot)
                     if again {
-                        s.ticking = true
-                        sink.after(std.time.millis(30), .DragTick)
+                        if typing { s.pane.ticking = true; sink.after(std.time.millis(30), .Ed(.Tick)) }
+                        else { s.ticking = true; sink.after(std.time.millis(30), .DragTick) }
                     }
-                    if !settling && !pointing {
-                        update(mut s, move msg)
+                    if s.ed.stamp != stamp && !s.previewing {
+                        s.previewing = true
+                        sink.after(std.time.millis(60), .Preview)
+                    }
+                    if !settling && !pointing && !typing {
+                        if msg is .Save { let _ = save(mut s) }
+                        else if !s.ed.dirty() || !s.leaves(msg) || may_leave(mut s) {
+                            if msg is .Close { sink.quit() }
+                            update(mut s, move msg)
+                        }
                         ask(mut s, mut sink)
-                        if s.jump is .Some(_) || s.scroll != 0 { sink.after(std.time.millis(1), .Settle) }
                     }
+                    if !settling && (s.jump is .Some(_) || s.scroll != 0 || s.sync) { sink.after(std.time.millis(1), .Settle) }
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => pump = .Done

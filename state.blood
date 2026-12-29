@@ -11,11 +11,13 @@ pub enum Msg {
     Drag { x: f32, y: f32 }
     Release, DragTick, Over(bool)
     SelectAll, Copy
+    /// Only in the full version.
+    Ed(EdMsg), Save, NewFile, TogglePane, Preview, Close
 }
 
 /// Work the window loop does after a message, because it needs the window or the system.
 @derive(Eq, Show)
-pub enum Ask { None, PickFile, PickFolder, Url(str), FocusFilter, FocusQuery }
+pub enum Ask { None, PickFile, PickFolder, NewFile, Url(str), FocusFilter, FocusQuery, FocusEditor }
 
 @derive(Copy, Eq, Show)
 pub enum Hold { None, Dragging, Fixed }
@@ -55,7 +57,19 @@ pub struct State {
     pub ticking: bool = false
     pub over: bool = false
     pub copied: bool = false
+    /// The full version has an editor beside the page. The read-only one never changes a file.
+    pub full: bool = false
+    pub split: bool = true
+    pub ed: Buf = Buf {}
+    pub pane: Pane = Pane {}
+    /// The page has to scroll to the part that the editor shows.
+    pub sync: bool = false
+    /// A `Preview` is on its way.
+    pub previewing: bool = false
 }
+
+pub fn State.app_name(s: State) -> str { if s.full { "Bloodview Full" } else { "Bloodview" } }
+pub fn State.editing(s: State) -> bool { s.full && s.split && s.cur is .Some(_) }
 
 pub fn State.has_selection(s: State) -> bool { s.sel is .Some(x) && !x.is_empty() }
 
@@ -82,6 +96,44 @@ pub fn State.load(mut s: State, ix: u64) {
     s.rev += 1
     s.notice = ""
     s.jump = .None
+    if s.full {
+        s.ed = Buf.open(s.lib.notes[ix].text)
+        s.pane = Pane { focus: s.pane.focus }
+        if s.split { s.ask = .FocusEditor }
+    }
+}
+
+/// Whether a message would replace the text in the editor.
+pub fn State.leaves(s: State, msg: Msg) -> bool {
+    let .Some(now) = s.cur else { return false }
+    match msg {
+        .Show(ix) => ix != now
+        .Hit(i) => i < s.hits.len() && s.hits[i].note != now
+        .Follow(link) => s.lib.resolve(s.path(), link) is .Note { ix, .. } && ix != now
+        .Back => !s.back.is_empty()
+        .Forward => !s.forward.is_empty()
+        .Reload | .Close => true
+        _ => false
+    }
+}
+
+/// Puts the saved text of the open note in the library, with its links and for the search.
+pub fn State.note_saved(mut s: State, text: str) {
+    let .Some(ix) = s.cur else { return }
+    s.lib.notes[ix].text = text.clone()
+    s.lib.notes[ix].low = std.text.lower(text)
+    s.ed.mark_saved()
+    for k in 0..s.links_in.len() {
+        let kept: Vec<u64> = []
+        for from in s.links_in[k] { if from != ix { kept.push(from) } }
+        s.links_in[k] = kept
+    }
+    for link in links_of(parse(text)) {
+        if s.lib.resolve(s.lib.notes[ix].path, link) is .Note { ix: to, .. } {
+            if to != ix && !s.links_in[to].contains(ix) { s.links_in[to].push(ix) }
+        }
+    }
+    s.hits = s.lib.search(s.query, 300)
 }
 
 pub fn State.visit(mut s: State, ix: u64) {
@@ -127,6 +179,7 @@ pub fn State.use_library(mut s: State, move lib: Library, want: str) {
     s.back.clear()
     s.forward.clear()
     s.cur = .None
+    s.ed = Buf {}
     s.filter = ""
     s.hits = []
     s.query = ""
@@ -179,10 +232,13 @@ pub fn State.reload(mut s: State) needs { std.sys.Fs } {
     s.cur = .None
     if s.lib.index_of(path) is .Some(ix) {
         let gen = s.gen
+        let top = s.pane.top
         s.load(ix)
         s.gen = gen
+        s.pane.top = top
     } else {
         s.doc = Doc {}
+        s.ed = Buf {}
         s.laid = []
         s.select(.None)
         s.rev += 1
@@ -239,6 +295,7 @@ pub fn update(mut s: State, move msg: Msg) needs { std.sys.Fs } {
             let line = s.hits[i].line
             s.visit(ix)
             s.jump = block_at(s.doc, line)
+            if s.full && line > 0 && line <= s.ed.lines.len() { s.ed.go(At { l: line - 1, c: 0 }, false); s.pane.show = true }
         }
         .Jump(b) => s.jump = .Some(b)
         .Scroll(d) => s.scroll = d
@@ -246,7 +303,13 @@ pub fn update(mut s: State, move msg: Msg) needs { std.sys.Fs } {
         .SelectAll => if s.cur is .Some(_) { s.select(select_blocks(s.laid, 0, s.laid.len())) }
         .Over(on) => s.over = on
         .Release => s.hold = .None
+        .NewFile => s.ask = .NewFile
+        .TogglePane => {
+            s.split = !s.split
+            s.pane.focus = false
+            if s.split { s.ask = .FocusEditor }
+        }
         // These need the window, so the window loop handles them.
-        .Settle | .Press { .. } | .Drag { .. } | .DragTick | .Copy => {}
+        .Ed(_) | .Save | .Preview | .Close | .Settle | .Press { .. } | .Drag { .. } | .DragTick | .Copy => {}
     }
 }

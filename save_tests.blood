@@ -1,0 +1,65 @@
+namespace bloodview
+
+// Answers the question windows without showing them.
+priv layer SayYes: Question {
+    fn ask(_k: i32, _name: str) -> i32 { 1 }
+}
+
+priv layer SayNo: Question {
+    fn ask(_k: i32, _name: str) -> i32 { 0 }
+}
+
+priv fn opened() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("v")?
+    std.sys.write_text("v/a.md", "\u{feff}one\r\ntwo\r\n")?
+    std.sys.write_text("v/b.md", "see [a](a.md)")?
+    let s = State { full: true }
+    s.open_path("v/a.md")
+    s
+}
+
+test "saving keeps the line ends and the file mark" {
+    provide { std.sys.MemFs, SayNo } {
+        let s = opened()?
+        assert s.cur == .Some(0) && !s.ed.dirty()
+        s.ed.go(At { l: 0, c: 3 }, false)
+        s.ed.insert("!")
+        s.ed.new_line()
+        assert s.ed.dirty() && save(mut s) && !s.ed.dirty()
+        assert std.sys.Fs.read_text("v/a.md")? == "\u{feff}one!\r\n\r\ntwo\r\n"
+        assert s.lib.notes[0].text == "one!\r\n\r\ntwo\r\n"
+        // A second save has the right file to compare with.
+        s.ed.insert("x")
+        assert save(mut s)
+    }
+}
+
+test "a file that another program changed is only replaced after a yes" {
+    provide { std.sys.MemFs } {
+        let s = opened()?
+        s.ed.insert("mine ")
+        std.sys.write_text("v/a.md", "theirs")?
+        provide { SayNo } { assert !save(mut s) }
+        assert s.ed.dirty() && std.sys.Fs.read_text("v/a.md")? == "theirs"
+        provide { SayYes } { assert save(mut s) }
+        assert std.sys.Fs.read_text("v/a.md")? == "\u{feff}mine one\r\ntwo\r\n"
+    }
+}
+
+test "a new file never empties one that exists" {
+    provide { std.sys.MemFs } {
+        let s = opened()?
+        new_file(mut s, "v/b.md")
+        assert std.sys.Fs.read_text("v/b.md")? == "see [a](a.md)" && s.path() == "b.md"
+        new_file(mut s, "v/c")
+        assert std.sys.Fs.read_text("v/c.md")? == "" && s.path() == "c.md"
+    }
+}
+
+test "only steps that replace the text ask about unsaved changes" {
+    provide { std.sys.MemFs } {
+        let s = opened()?
+        assert s.leaves(.Show(1)) && !s.leaves(.Show(0)) && s.leaves(.Close) && s.leaves(.Reload)
+        assert !s.leaves(.Back) && !s.leaves(.TogglePane) && !s.leaves(.Copy)
+    }
+}

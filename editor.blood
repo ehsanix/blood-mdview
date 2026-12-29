@@ -1,0 +1,353 @@
+namespace bloodview
+
+// The editor pane of the full version: layout, drawing and what the mouse and keys do.
+// It draws only the rows on screen and scrolls by itself, so long files stay quick.
+
+pub const ED_PAD_X: f32 = 16.0
+pub const ED_PAD_Y: f32 = 12.0
+priv const ED_SIZE: f32 = 14.0
+
+@derive(Eq)
+pub enum EdMsg {
+    Down { x: f32, y: f32, clicks: u32, extend: bool }
+    Move { x: f32, y: f32 }
+    Up, Tick
+    Wheel(f32)
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    /// Letters an input method has not finished yet.
+    Compose(str)
+    Focus(bool)
+}
+
+/// What the pane needs besides the text itself.
+pub struct Pane {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub zoom: f32 = 0.0
+    pub top: f32 = 0.0
+    /// Number of the first row of each source line, then the number of all rows.
+    pub starts: Vec<u64> = [0]
+    pub sel: Option<Sel> = .None
+    /// Row and distance from the left edge of the pane.
+    pub caret_row: u64 = 0
+    pub caret_x: f32 = 0.0
+    pub focus: bool = false
+    pub hold: Hold = .None
+    /// While the scroll bar is dragged: where on the bar the mouse holds it.
+    pub grip: Option<f32> = .None
+    pub mouse_x: f32 = 0.0
+    pub mouse_y: f32 = 0.0
+    pub ticking: bool = false
+    pub compose: str = ""
+    /// The caret moved, so it has to be on screen.
+    pub show: bool = false
+}
+
+pub fn ed_id() -> ui.Id { ui.key("root").child("body").child("ed") }
+pub fn Pane.size(p: Pane) -> f32 { ED_SIZE * p.zoom }
+pub fn Pane.row_h(p: Pane) -> f32 { ED_SIZE * p.zoom * 1.6 }
+pub fn Pane.rows(p: Pane) -> u64 { p.starts[p.starts.len() - 1] }
+priv fn Pane.room(p: Pane) -> f32 { std.num.max(p.w - ED_PAD_X * 2.0, 60.0) }
+pub fn Pane.most(p: Pane) -> f32 { std.num.max(p.rows().to_f32() * p.row_h() + ED_PAD_Y * 2.0 - p.h, 0.0) }
+
+/// Source line and row in it for a row number.
+pub fn Pane.row_at(p: Pane, row: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = p.starts.len() - 2
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if p.starts[mid] <= row { lo = mid } else { hi = mid - 1 }
+    }
+    (lo, row - p.starts[lo])
+}
+
+/// Position and height of the scroll bar, or nothing when all text fits.
+pub fn Pane.thumb(p: Pane) -> Option<(f32, f32)> {
+    let most = p.most()
+    if most <= 0.0 || p.h <= 0.0 { return .None }
+    let h = std.num.max(p.h * p.h / (p.h + most), 28.0)
+    .Some(((p.h - h) * p.top / most, h))
+}
+
+/// Keys the editor uses itself. All others go on to the window's shortcuts.
+pub fn ed_wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let mac = std.os.target() is .MacOs
+    match key {
+        .Escape => return false
+        .Up | .Down => return !mods.ctrl && !mods.opt && (!mods.cmd || mac)
+        .Enter | .Tab | .Space => return !mods.cmd && !mods.ctrl && !mods.opt
+        .PageUp | .PageDown => return !mods.cmd && !mods.ctrl && !mods.opt
+        // Alt with an arrow goes back and forward on Windows.
+        .Left | .Right => if mods.opt && !mac { return false }
+        _ => {}
+    }
+    !(ui.edit_key(key, mods) is .Pass)
+}
+
+/// Lays out what changed, keeps the scroll place valid and works out where the caret is.
+pub fn ed_prepare(mut s: State, mut widths: Widths, sh: ui.Window, w: f32, h: f32) needs { ui.WindowHost } {
+    let zoom = s.zoom_factor()
+    let all = s.pane.w != w || s.pane.zoom != zoom
+    s.pane.w = w
+    s.pane.h = h
+    s.pane.zoom = zoom
+    let size = s.pane.size()
+    let room = s.pane.room()
+    let changed = all || s.pane.starts.len() != s.ed.lines.len() + 1
+    for i in 0..s.ed.lines.len() {
+        if !all && !s.ed.lines[i].rows.is_empty() { continue }
+        let text = s.ed.lines[i].text.clone()
+        let face = ed_face(text)
+        measure_text(mut widths, show_tabs(text), face, size, sh)
+        s.ed.lines[i].rows = ed_rows(text, face, size, room, widths)
+        changed = true
+    }
+    if changed {
+        let starts: Vec<u64> = [0]
+        let n: u64 = 0
+        for l in s.ed.lines { n += l.rows.len(); starts.push(n) }
+        s.pane.starts = starts
+    }
+    let caret = s.ed.caret
+    let anchor = s.ed.anchor
+    let c = ed_pos(mut s, sh, caret)
+    s.pane.sel = if s.ed.has_selection() { .Some(Sel { anchor: ed_pos(mut s, sh, anchor), head: c }) } else { .None }
+    let line = s.ed.lines[caret.l].rows[c.part].line.clone()
+    s.pane.caret_row = s.pane.starts[caret.l] + c.part
+    s.pane.caret_x = ED_PAD_X + line_left(.Start, room, line) + ed_edge(line, c)
+    if s.pane.show {
+        s.pane.show = false
+        let y = ED_PAD_Y + s.pane.caret_row.to_f32() * s.pane.row_h()
+        if y - ED_PAD_Y < s.pane.top { s.pane.top = y - ED_PAD_Y }
+        if y + s.pane.row_h() + ED_PAD_Y > s.pane.top + h { s.pane.top = y + s.pane.row_h() + ED_PAD_Y - h }
+    }
+    s.pane.top = std.num.clamp(s.pane.top, 0.0, s.pane.most())
+    let first = ed_first(s.pane)
+    for r in first..ed_past(s.pane) { let (l, k) = s.pane.row_at(r); ed_fit(mut s, sh, l, k) }
+}
+
+pub fn ed_first(p: Pane) -> u64 { (std.num.max(p.top - ED_PAD_Y, 0.0) / p.row_h()).to_u64() }
+pub fn ed_past(p: Pane) -> u64 { std.num.min(ed_first(p) + (p.h / p.row_h()).to_u64() + 2, p.rows()) }
+
+priv fn ed_fit(mut s: State, sh: ui.Window, l: u64, k: u64) needs { ui.WindowHost } {
+    if s.ed.lines[l].rows[k].fitted { return }
+    let size = s.pane.size()
+    fit_line(mut s.ed.lines[l].rows[k].line, size, sh)
+    s.ed.lines[l].rows[k].fitted = true
+}
+
+/// A place in the text as a row and an exact distance.
+priv fn ed_pos(mut s: State, sh: ui.Window, at: At) -> Pos needs { ui.WindowHost } {
+    let k = s.ed.lines[at.l].row_of(at.c)
+    ed_fit(mut s, sh, at.l, k)
+    let row = s.ed.lines[at.l].rows[k]
+    let c = at.c - row.from
+    Pos { b: at.l, part: k, at: c, x: line_x(sh, row.line, s.ed.lines[at.l].text[row.from..row.to], c, s.pane.size()) }
+}
+
+/// Where the caret stands. At the end of a row that is the side where reading ends.
+priv fn ed_edge(line: Line, p: Pos) -> f32 {
+    for t in line.bits { if p.at >= t.from && p.at < t.to { return p.x } }
+    if line.rtl { 0.0 } else { line.width() }
+}
+
+/// Place in the text nearest to a point of the pane.
+priv fn ed_at(mut s: State, sh: ui.Window, x: f32, y: f32) -> At needs { ui.WindowHost } {
+    let up = std.num.max(y + s.pane.top - ED_PAD_Y, 0.0)
+    ed_in_row(mut s, sh, std.num.min((up / s.pane.row_h()).to_u64(), s.pane.rows() - 1), x)
+}
+
+priv fn ed_in_row(mut s: State, sh: ui.Window, r: u64, x: f32) -> At needs { ui.WindowHost } {
+    let (l, k) = s.pane.row_at(r)
+    ed_fit(mut s, sh, l, k)
+    let row = s.ed.lines[l].rows[k]
+    let text = s.ed.lines[l].text[row.from..row.to].clone()
+    let (c, _) = line_hit(sh, row.line, text, s.pane.size(), x - ED_PAD_X - line_left(.Start, s.pane.room(), row.line))
+    let at = At { l, c: row.from + c }
+    // The end of a wrapped row is also the start of the next one, so stay before the last space.
+    if k + 1 < s.ed.lines[l].rows.len() && at.c == row.to { return s.ed.step(at, false, .Grapheme) }
+    at
+}
+
+priv fn ed_vertical(mut s: State, sh: ui.Window, rows: i64, extend: bool) needs { ui.WindowHost } {
+    let now = s.pane.caret_row
+    let goal = s.ed.goal ?? s.pane.caret_x
+    let to = now.to_i64() + rows
+    let last = s.pane.rows().to_i64() - 1
+    let at = if to < 0 { At {} } else if to > last { s.ed.last() } else { ed_in_row(mut s, sh, to.to_u64(), goal) }
+    s.ed.go(at, extend)
+    s.ed.goal = .Some(goal)
+}
+
+priv fn ed_word(b: Buf, at: At) -> (At, At) {
+    let (from, to) = word_around(b.lines[at.l].text, at.c)
+    (At { l: at.l, c: from }, At { l: at.l, c: to })
+}
+
+priv fn ed_key(mut s: State, sh: ui.Window, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } {
+    let page = std.num.max((s.pane.h / s.pane.row_h()).to_i64() - 2, 1)
+    match key {
+        .Up => { if mods.cmd { s.ed.go(At {}, mods.shift) } else { ed_vertical(mut s, sh, -1, mods.shift) }; return }
+        .Down => { if mods.cmd { let end = s.ed.last(); s.ed.go(end, mods.shift) } else { ed_vertical(mut s, sh, 1, mods.shift) }; return }
+        .PageUp => { ed_vertical(mut s, sh, -page, mods.shift); return }
+        .PageDown => { ed_vertical(mut s, sh, page, mods.shift); return }
+        .Enter => { s.ed.new_line(); return }
+        .Tab => { if mods.shift { s.ed.outdent() } else { s.ed.indent() }; return }
+        .Space => { s.ed.insert(" "); return }
+        .Home => if mods.cmd { s.ed.go(At {}, mods.shift); return }
+        .End => if mods.cmd { let end = s.ed.last(); s.ed.go(end, mods.shift); return }
+        _ => {}
+    }
+    let caret = s.ed.caret
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            let k = s.ed.lines[caret.l].row_of(caret.c)
+            // The left arrow goes on reading in a line that runs from right to left.
+            let arrow = key is .Left || key is .Right
+            let ahead = if arrow && s.ed.lines[caret.l].rows[k].line.rtl { !right } else { right }
+            if unit is .Line {
+                let row = s.ed.lines[caret.l].rows[k]
+                let to = At { l: caret.l, c: if ahead { row.to } else { row.from } }
+                if ahead && k + 1 < s.ed.lines[caret.l].rows.len() { to = s.ed.step(to, false, .Grapheme) }
+                s.ed.go(to, extend)
+                return
+            }
+            let to = if s.ed.has_selection() && !extend && unit is .Grapheme { if ahead { s.ed.end() } else { s.ed.start() } } else { s.ed.step(caret, ahead, unit) }
+            s.ed.go(to, extend)
+        }
+        .Delete { unit, right } => s.ed.delete(right, unit)
+        .SelectAll => { let end = s.ed.last(); s.ed.go(At {}, false); s.ed.go(end, true) }
+        .Copy => { let _ = ed_copy(mut s, sh) }
+        .Cut => if ed_copy(mut s, sh) { s.ed.delete(true, .Grapheme) }
+        .Paste => if sh.clipboard_read() is .Some(t) { s.ed.insert(t); s.ed.stop_typing() }
+        .Undo => s.ed.undo_step()
+        .Redo => s.ed.redo_step()
+        .Pass => {}
+    }
+}
+
+priv fn ed_copy(mut s: State, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !s.ed.has_selection() { return false }
+    let ok = sh.clipboard_write(s.ed.selected())
+    if !ok { s.notice = "Could not copy. Another program may be using the clipboard." }
+    ok
+}
+
+/// Follows the mouse while its button is down. Outside the pane it also scrolls, and asks to be called again.
+priv fn ed_drag(mut s: State, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.pane.grip is .Some(grip) {
+        if s.pane.thumb() is .Some((_, h)) && s.pane.h > h { s.pane.top = std.num.clamp((s.pane.mouse_y - grip) / (s.pane.h - h), 0.0, 1.0) * s.pane.most() }
+        return false
+    }
+    if !(s.pane.hold is .Dragging) { return false }
+    let y = std.num.clamp(s.pane.mouse_y, 0.0, std.num.max(s.pane.h - 1.0, 0.0))
+    let x = s.pane.mouse_x
+    let past = s.pane.mouse_y - y
+    if past != 0.0 { s.pane.top = std.num.clamp(s.pane.top + std.num.clamp(past * 0.5, -60.0, 60.0), 0.0, s.pane.most()) }
+    let at = ed_at(mut s, sh, x, y)
+    s.ed.go(at, true)
+    past != 0.0
+}
+
+/// Handles one message for the pane. Returns whether to send a `Tick` soon.
+pub fn ed_on(mut s: State, move msg: EdMsg, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let caret = s.ed.caret
+    let stamp = s.ed.stamp
+    let again = false
+    match move msg {
+        .Down { x, y, clicks, extend } => {
+            s.pane.mouse_x = x
+            s.pane.mouse_y = y
+            if x > s.pane.w - 14.0 && s.pane.thumb() is .Some((top, h)) {
+                // A press beside the bar takes the bar there first.
+                s.pane.grip = .Some(if y >= top && y <= top + h { y - top } else { h / 2.0 })
+                let _ = ed_drag(mut s, sh)
+                return false
+            }
+            let at = ed_at(mut s, sh, x, y)
+            if clicks == 2 { let (a, z) = ed_word(s.ed, at); s.ed.go(a, false); s.ed.go(z, true); s.pane.hold = .Fixed }
+            else if clicks > 2 {
+                let len = s.ed.lines[at.l].text.len()
+                s.ed.go(At { l: at.l, c: 0 }, false)
+                s.ed.go(At { l: at.l, c: len }, true)
+                s.pane.hold = .Fixed
+            } else { s.ed.go(at, extend); s.pane.hold = .Dragging }
+            return false
+        }
+        .Move { x, y } => { s.pane.mouse_x = x; s.pane.mouse_y = y; return ed_drag(mut s, sh) && !s.pane.ticking }
+        .Tick => { s.pane.ticking = false; return ed_drag(mut s, sh) }
+        .Up => { s.pane.hold = .None; s.pane.grip = .None }
+        .Wheel(d) => s.pane.top = std.num.clamp(s.pane.top + d, 0.0, s.pane.most())
+        .Key { key, mods } => ed_key(mut s, sh, key, mods)
+        .Text(t) => {
+            s.pane.compose = ""
+            let clean: str = ""
+            for c in t.chars() { let ch: u32 = c; if ch >= 32 && ch != 127 { clean.push_char(c) } }
+            if !clean.is_empty() { s.ed.insert(clean) }
+        }
+        .Compose(t) => { s.pane.compose = move t; s.pane.show = true }
+        .Focus(on) => { s.pane.focus = on; if !on { s.pane.compose = "" } }
+    }
+    if s.ed.caret != caret || s.ed.stamp != stamp { s.pane.show = true }
+    again
+}
+
+priv fn ed_ink(text: str) -> u32 {
+    if text.starts_with("#") { BRIGHT } else if text.starts_with(">") { DIM } else if text.starts_with("```") { CODE_INK } else { INK }
+}
+
+pub fn draw_editor(mut v: ui.View<Msg>, s: State) {
+    let p = s.pane
+    let rh = p.row_h()
+    let size = p.size()
+    let room = p.room()
+    v.col("ed", ui.Box { w: .Fixed(p.w), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x131316u32)), clip_children: true }) }) { mut v =>
+        for r in ed_first(p)..ed_past(p) {
+            let (l, k) = p.row_at(r)
+            if l >= s.ed.lines.len() || k >= s.ed.lines[l].rows.len() { break }
+            let line = s.ed.lines[l].rows[k].line
+            let y = ED_PAD_Y + r.to_f32() * rh - p.top
+            let left = ED_PAD_X + line_left(.Start, room, line)
+            for (a, b) in spans_in(p.sel, l, k, line) {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a, y, w: b - a, h: rh }, fill: rgb(MARKED) })
+            }
+            let ink = rgb(ed_ink(s.ed.lines[l].text))
+            for b in line.bits {
+                let _ = v.paint_text(show_tabs(line.shown(b)), ui.PaintText { at: ui.Rect { x: left + b.x, y, w: b.w + 2.0, h: rh }, color: ink, font: ui.Font.sized(size, line.frags[b.frag].face) })
+            }
+        }
+        if p.focus {
+            let x = p.caret_x
+            let y = ED_PAD_Y + p.caret_row.to_f32() * rh - p.top
+            if p.compose.is_empty() {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 0.75, y: y + rh * 0.1, w: 1.5, h: rh * 0.8 }, fill: rgb(BRIGHT) })
+            } else {
+                let w = p.compose.len().to_f32() * size
+                let _ = v.paint_text(on_screen(p.compose), ui.PaintText { at: ui.Rect { x, y: y - rh * 0.9, w, h: rh }, color: rgb(LINK), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+            }
+        }
+        if p.thumb() is .Some((top, h)) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: p.w - 9.0, y: top + 2.0, w: 5.0, h: h - 4.0 }, fill: rgb(if p.grip is .Some(_) { DIM } else { 0x44444cu32 }), radius: 2.5 })
+        }
+    }
+    v.on_input { move e =>
+        let x = e.x
+        let y = e.y
+        let mods = e.mods
+        match move e.kind {
+            .Down { button: .Left, clicks } => .Send(.Ed(.Down { x, y, clicks, extend: mods.shift }))
+            .Move => if s.pane.hold is .Dragging || s.pane.grip is .Some(_) { .Send(.Ed(.Move { x, y })) } else if !s.over { .Send(.Over(true)) } else { .Pass }
+            .Up { .. } => .Send(.Ed(.Up))
+            .Cancel => .Send(.Ed(.Up))
+            .Leave => if s.over { .Send(.Over(false)) } else { .Pass }
+            .Wheel { dy, .. } => .Send(.Ed(.Wheel(dy)))
+            .Key { key, .. } => if ed_wants(key, mods) { .Send(.Ed(.Key { key, mods })) } else { .Pass }
+            .Text { text } => .Send(.Ed(.Text(text.clone())))
+            .Composing { text, .. } => .Send(.Ed(.Compose(text.clone())))
+            .Focus => .Send(.Ed(.Focus(true)))
+            .Blur => .Send(.Ed(.Focus(false)))
+            _ => .Pass
+        }
+    }
+}

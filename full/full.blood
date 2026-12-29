@@ -1,0 +1,6 @@
+/// Bloodview Full: the same app with an editor beside the page.
+namespace bloodview.full
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, bloodview.Desk, bloodview.Dialogs, std.sys.SystemFs, std.sys.SystemEnv } { bloodview.start(true) }
+}

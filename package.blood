@@ -1,7 +1,8 @@
-/// Bloodview: a read-only Markdown viewer for Windows and Mac.
+/// Bloodview: a Markdown viewer for Windows and Mac. `bloodview.main` is read-only,
+/// `bloodview.full.main` adds an editor.
 Package {
     name: "bloodview"
-    version: "0.1.1"
+    version: "0.2.0"
     entry: "bloodview.main"
     deps: [
         Dep { name: "md", source: .Blood }
